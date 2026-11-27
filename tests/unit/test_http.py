@@ -1,0 +1,221 @@
+"""The HTTP boundary through Flask's test client: status codes, the error model,
+and the authentication attacks - each one must be refused."""
+
+import base64
+import hashlib
+import hmac
+import json
+import time
+from datetime import datetime, timedelta, timezone
+
+import jwt
+import pytest
+
+from dibs.tools import idp
+from dibs.tools.keys import keypair_pem
+
+from conftest import AUDIENCE, GARAGE, IDP_ISSUER, OTHER_GARAGE, auth
+
+
+def b64(obj):
+    return base64.urlsafe_b64encode(json.dumps(obj).encode()).rstrip(b"=").decode()
+
+
+def create(client, token, key="key-http-01", body=None):
+    headers = {**auth(token("entry-kiosk")), "Idempotency-Key": key}
+    return client.post(f"/v1/garages/{GARAGE}/assignments", json=body or {}, headers=headers)
+
+
+# --- happy path and the contract's headers ---------------------------------------------------------
+
+def test_create_returns_201_with_ticket_location_and_request_id(client, token):
+    res = create(client, token)
+    body = res.get_json()
+    assert res.status_code == 201
+    assert res.headers["Location"] == f"/v1/assignments/{body['id']}"
+    assert len(res.headers["X-Request-Id"]) >= 8
+    assert body["ticket"].startswith("eyJ") and body["status"] == "ASSIGNED"
+
+
+def test_retry_with_same_key_replays_with_header(client, token):
+    first = create(client, token, "key-http-02")
+    again = create(client, token, "key-http-02")
+    assert again.status_code == 201 and again.headers["Idempotency-Replayed"] == "true"
+    assert again.get_json() == first.get_json()
+
+
+def test_the_access_log_marks_only_the_replay(client, token, caplog):
+    caplog.set_level("INFO", logger="dibs.interface.access")
+    create(client, token, "key-http-log")
+    create(client, token, "key-http-log")
+    lines = [r for r in caplog.records if r.name == "dibs.interface.access"]
+    assert [getattr(r, "replayed", False) for r in lines] == [False, True]
+
+
+def test_caller_request_id_is_echoed(client, token):
+    res = client.get(f"/v1/garages/{GARAGE}/availability",
+                     headers={**auth(token("entry-kiosk")), "X-Request-Id": "trace-abc-123"})
+    assert res.status_code == 200 and res.headers["X-Request-Id"] == "trace-abc-123"
+
+
+def test_ticket_holder_flow_over_http(client, token):
+    ticket = create(client, token, "key-http-03").get_json()
+    me = auth(ticket["ticket"])
+    assert client.get(f"/v1/assignments/{ticket['id']}", headers=me).status_code == 200
+    res = client.post(f"/v1/assignments/{ticket['id']}/reassign", json={},
+                      headers={**me, "Idempotency-Key": "key-http-04"})
+    assert res.status_code == 201 and res.get_json()["replaces"] == ticket["id"]
+
+
+# --- the error model ---------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("headers,body,status,code", [
+    ({}, {}, 422, "IDEMPOTENCY_KEY_REQUIRED"),
+    ({"Idempotency-Key": "short"}, {}, 422, "IDEMPOTENCY_KEY_REQUIRED"),
+    ({"Idempotency-Key": "key-http-10"}, {"needs": {"evCharger": "yes"}}, 422, "VALIDATION_FAILED"),
+    ({"Idempotency-Key": "key-http-11"}, {"surprise": 1}, 422, "VALIDATION_FAILED"),
+])
+def test_bad_requests_get_coded_errors(client, token, headers, body, status, code):
+    res = client.post(f"/v1/garages/{GARAGE}/assignments", json=body,
+                      headers={**auth(token("entry-kiosk")), **headers})
+    assert res.status_code == status and res.get_json()["error"] == code
+
+
+def test_any_key_of_8_to_128_characters_is_accepted_as_v1_0_promised(client, token):
+    # v1.0 limited only the key's length; rejecting other characters later would be breaking.
+    assert create(client, token, key="b64/key+with=chars").status_code == 201
+
+
+def test_malformed_json_is_400_not_a_crash(client, token):
+    res = client.post(f"/v1/garages/{GARAGE}/assignments", data="{not json",
+                      headers={**auth(token("entry-kiosk")), "Idempotency-Key": "key-http-12",
+                               "Content-Type": "application/json"})
+    assert res.status_code == 400 and res.get_json()["error"] == "MALFORMED_REQUEST"
+
+
+def test_unknown_route_and_method_are_coded_json(client):
+    assert client.get("/v1/nothing").get_json()["error"] == "NOT_FOUND"
+    res = client.delete("/v1/assignments/asg_abcdefgh")
+    assert res.status_code == 405 and res.get_json()["error"] == "METHOD_NOT_ALLOWED"
+
+
+def test_malformed_id_is_not_found(client, token):
+    res = client.get("/v1/assignments/../../etc/passwd", headers=auth(token("entry-kiosk")))
+    assert res.status_code == 404
+
+
+def test_unexpected_failure_never_leaks_a_stack_trace(client, token, services, monkeypatch):
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("secret internal detail")
+    monkeypatch.setattr(services.garages, "availability", boom)
+    res = client.get(f"/v1/garages/{GARAGE}/availability", headers=auth(token("entry-kiosk")))
+    assert res.status_code == 500 and res.get_json()["error"] == "INTERNAL_ERROR"
+    assert b"secret internal detail" not in res.data and b"Traceback" not in res.data
+
+
+# --- authentication: 401 ------------------------------------------------------------------------------
+
+def test_missing_token(client):
+    res = client.get(f"/v1/garages/{GARAGE}/availability")
+    assert res.status_code == 401 and res.get_json()["error"] == "UNAUTHENTICATED"
+
+
+def test_attack_a_tampered_payload_is_rejected(client, token):
+    header, payload, signature = token("entry-kiosk").split(".")
+    claims = json.loads(base64.urlsafe_b64decode(payload + "=="))
+    claims["scope"] += " assignments:read"  # self-granted operator powers
+    forged = f"{header}.{b64(claims)}.{signature}"
+    assert client.get(f"/v1/garages/{GARAGE}/availability", headers=auth(forged)).status_code == 401
+
+
+def test_attack_b_alg_none_is_rejected(client):
+    now = int(time.time())
+    claims = {"iss": IDP_ISSUER, "aud": AUDIENCE, "sub": "operator:mallory", "garage": GARAGE,
+              "scope": "availability:read assignments:read", "iat": now, "exp": now + 600}
+    unsigned = f"{b64({'alg': 'none', 'typ': 'JWT'})}.{b64(claims)}."
+    assert client.get(f"/v1/garages/{GARAGE}/availability", headers=auth(unsigned)).status_code == 401
+
+
+def test_attack_b_hs256_with_the_public_key_is_rejected(client, keys):
+    now = int(time.time())
+    claims = {"iss": IDP_ISSUER, "aud": AUDIENCE, "sub": "operator:mallory", "garage": GARAGE,
+              "scope": "availability:read assignments:read", "iat": now, "exp": now + 600}
+    header = b64({"alg": "HS256", "typ": "JWT"})
+    body = f"{header}.{b64(claims)}"
+    sig = base64.urlsafe_b64encode(hmac.new(keys.idp_public, body.encode(), hashlib.sha256).digest())
+    forged = f"{body}.{sig.rstrip(b'=').decode()}"
+    assert client.get(f"/v1/garages/{GARAGE}/availability", headers=auth(forged)).status_code == 401
+
+
+def test_attack_c_token_for_another_service_is_rejected(client, keys):
+    now = datetime.now(timezone.utc)
+    claims = {"iss": IDP_ISSUER, "aud": "https://api.library.example", "sub": "kiosk:lane-1",
+              "garage": GARAGE, "scope": "assignments:create availability:read",
+              "iat": int(now.timestamp()), "exp": int((now + timedelta(minutes=5)).timestamp())}
+    confused_deputy = jwt.encode(claims, keys.idp_private, algorithm="RS256")
+    assert client.get(f"/v1/garages/{GARAGE}/availability", headers=auth(confused_deputy)).status_code == 401
+
+
+def test_expired_token_is_rejected(client, keys):
+    past = datetime.now(timezone.utc) - timedelta(hours=2)
+    stale = jwt.encode({"iss": IDP_ISSUER, "aud": AUDIENCE, "sub": "kiosk:lane-1", "garage": GARAGE,
+                        "scope": "availability:read", "iat": int(past.timestamp()),
+                        "exp": int((past + timedelta(minutes=15)).timestamp())},
+                       keys.idp_private, algorithm="RS256")
+    assert client.get(f"/v1/garages/{GARAGE}/availability", headers=auth(stale)).status_code == 401
+
+
+def test_attacker_signing_with_own_key_is_rejected(client):
+    attacker_private, _ = keypair_pem()
+    forged = idp.issue(attacker_private, IDP_ISSUER, AUDIENCE, "operator", GARAGE, "mallory")
+    assert client.get(f"/v1/garages/{GARAGE}/availability", headers=auth(forged)).status_code == 401
+
+
+def test_a_tampered_ticket_is_rejected(client, token):
+    mine = create(client, token, "key-http-27").get_json()
+    header, payload, signature = mine["ticket"].split(".")
+    middle = len(signature) // 2
+    changed = "A" if signature[middle] != "A" else "B"
+    forged = f"{header}.{payload}.{signature[:middle]}{changed}{signature[middle + 1:]}"
+    assert client.get(f"/v1/assignments/{mine['id']}", headers=auth(forged)).status_code == 401
+    assert client.get(f"/v1/assignments/{mine['id']}", headers=auth(mine["ticket"])).status_code == 200
+
+
+# --- authorization: 403 / 404 ------------------------------------------------------------------------------
+
+def test_missing_scope_is_403(client, token):
+    res = client.post(f"/v1/garages/{GARAGE}/assignments", json={},
+                      headers={**auth(token("operator")), "Idempotency-Key": "key-http-20"})
+    assert res.status_code == 403 and res.get_json()["error"] == "FORBIDDEN"
+
+
+def test_kiosk_of_another_garage_is_403(client, token):
+    res = client.post(f"/v1/garages/{OTHER_GARAGE}/assignments", json={},
+                      headers={**auth(token("entry-kiosk")), "Idempotency-Key": "key-http-21"})
+    assert res.status_code == 403
+
+
+def test_a_ticket_cannot_touch_another_visit(client, token):
+    mine = create(client, token, "key-http-22").get_json()
+    theirs = create(client, token, "key-http-23").get_json()
+    me = auth(mine["ticket"])
+    assert client.get(f"/v1/assignments/{theirs['id']}", headers=me).status_code == 404
+    res = client.post(f"/v1/assignments/{theirs['id']}/reassign", json={},
+                      headers={**me, "Idempotency-Key": "key-http-24"})
+    assert res.status_code == 404
+
+
+def test_a_ticket_cannot_act_as_a_kiosk(client, token):
+    mine = create(client, token, "key-http-25").get_json()
+    res = client.post(f"/v1/garages/{GARAGE}/assignments", json={},
+                      headers={**auth(mine["ticket"]), "Idempotency-Key": "key-http-26"})
+    assert res.status_code == 403
+
+
+# --- the test front end's origin ---------------------------------------------------------------------------
+
+def test_cors_headers_only_for_the_allowed_front_end(client):
+    ok = client.get("/health/live", headers={"Origin": "http://localhost:8080"})
+    evil = client.get("/health/live", headers={"Origin": "https://evil.example"})
+    assert ok.headers["Access-Control-Allow-Origin"] == "http://localhost:8080"
+    assert "Access-Control-Allow-Origin" not in evil.headers

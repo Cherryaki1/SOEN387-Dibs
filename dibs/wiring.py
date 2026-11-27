@@ -1,0 +1,76 @@
+"""The composition root: the one place that knows every layer and connects them.
+
+Swapping PostgreSQL for the in-memory double is an edit here, never in the
+service or domain.
+"""
+
+import logging
+from dataclasses import dataclass
+
+from .data.db import engine_for
+from .data.migrate import current_version, latest_available
+from .data.sql import SqlUnitOfWork
+from .interface.auth import JwtTicketIssuer, TokenVerifier
+from .interface.contract import Contract
+from .service.assignments import AssignmentService
+from .service.garages import GarageService
+from .service.support import ServiceSettings, utc_now
+
+log = logging.getLogger("dibs.wiring")
+
+
+@dataclass
+class Services:
+    assignments: AssignmentService
+    garages: GarageService
+
+
+class Container:
+    """Everything the interface layer needs, built once at startup."""
+
+    def __init__(self, settings, services, verifier, contract, readiness_problems=lambda: []):
+        self.settings = settings
+        self.services = services
+        self.verifier = verifier
+        self.contract = contract
+        self.readiness_problems = readiness_problems
+
+
+def service_settings(settings):
+    return ServiceSettings(
+        spot_locking=settings.spot_locking,
+        race_delay_seconds=settings.demo_race_delay_ms / 1000.0,
+    )
+
+
+def build_services(uow_factory, tickets, svc_settings, clock=utc_now):
+    return Services(
+        assignments=AssignmentService(uow_factory, tickets, svc_settings, clock),
+        garages=GarageService(uow_factory, svc_settings, clock),
+    )
+
+
+def build_api(settings):
+    settings.require("idp_public_key", "ticket_private_key", "ticket_public_key")
+    engine = engine_for(settings)
+
+    def uow_factory():
+        return SqlUnitOfWork(engine)
+
+    tickets = JwtTicketIssuer(settings.ticket_private_key, settings.ticket_issuer,
+                              settings.api_audience, settings.ticket_ttl_hours)
+    verifier = TokenVerifier(settings.api_audience, settings.idp_issuer, settings.idp_public_key,
+                             settings.ticket_issuer, settings.ticket_public_key)
+    services = build_services(uow_factory, tickets, service_settings(settings))
+
+    def readiness_problems():
+        try:
+            version, expected = current_version(engine), latest_available()
+        except Exception as err:  # readiness must answer, never crash
+            log.warning("readiness check failed", extra={"error": str(err)})
+            return ["database unreachable"]
+        return [] if version >= expected else [f"schema at version {version}, expected {expected}"]
+
+    if settings.spot_locking != "pessimistic":
+        log.warning("SPOT LOCKING DISABLED - demonstration mode, the race is NOT prevented")
+    return Container(settings, services, verifier, Contract(settings.contract_path), readiness_problems)

@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dibs driver phone</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/config.js"></script>
+  <script src="/app.js"></script>
+</head>
+<body>
+<header>
+  <strong>Dibs</strong>
+  <nav>
+    <a href="/">Home</a>
+    <a href="/entry.html">Entry kiosk</a>
+    <a href="/driver.html" aria-current="page">Driver phone</a>
+  </nav>
+</header>
+<main>
+  <div class="panel">
+    <h1>Driver phone</h1>
+    <p class="hint">The phone sends the ticket as its Bearer token. No account, no password.</p>
+    <label>Ticket <select id="which"></select></label>
+    <button id="refresh">Refresh</button>
+    <button id="forget" title="Tickets are kept in this browser; a database reset does not remove them">Forget all tickets</button>
+    <details><summary>The ticket this phone sends (a signed JWT:)</summary>
+      <textarea id="ticket" spellcheck="false" aria-label="The ticket this phone sends"></textarea></details>
+  </div>
+
+  <div class="panel" id="view" hidden>
+    <div class="big-spot" id="spot"></div>
+    <p>Status: <span class="status" id="status"></span></p>
+    <dl class="kv" id="details"></dl>
+    <div id="result"></div>
+    <button id="taken">My spot is taken</button>
+  </div>
+</main>
+<script>
+  let current = null;   // the saved ticket {id, ticket, ...}
+
+  function choose() {
+    ticketOptions("which");
+    const wanted = new URLSearchParams(location.hash.slice(1)).get("id") || localStorage.getItem("dibs.current");
+    if (wanted && ticketById(wanted)) el("which").value = wanted;
+    current = ticketById(el("which").value) || null;
+    el("ticket").value = current ? current.ticket : "";
+    if (current) localStorage.setItem("dibs.current", current.id);
+  }
+
+  function sentTicket() { return el("ticket").value.trim(); }
+
+  async function load() {
+    if (!current) return;
+    const res = await api("GET", `/v1/assignments/${current.id}`, { token: sentTicket() });
+    el("view").hidden = false;
+    if (!res.ok) {
+      el("spot").textContent = "";
+      el("status").textContent = "";
+      el("details").innerHTML = "";
+      el("taken").disabled = true;
+      message("result", "err", errorHtml(res));
+      return;
+    }
+    const a = res.data;
+    el("result").innerHTML = "";
+    el("spot").textContent = `${a.spot.label}, Level ${a.spot.level}`;
+    el("status").textContent = a.status;
+    el("details").innerHTML = `
+      <dt>Assignment</dt><dd class="mono">${esc(a.id)}</dd>
+      <dt>Entered</dt><dd>${esc(when(a.enteredAt))}</dd>
+      <dt>Credit</dt><dd>${money(a.creditCents)} (from ${a.reassignCount} reassignment(s))</dd>
+      ${a.replacedBy ? `<dt>Replaced by</dt><dd class="mono">${esc(a.replacedBy)}</dd>` : ""}`;
+    el("taken").disabled = a.status !== "ASSIGNED";
+  }
+
+  el("which").onchange = () => {
+    current = ticketById(el("which").value);
+    el("ticket").value = current ? current.ticket : "";
+    localStorage.setItem("dibs.current", current.id);
+    load();
+  };
+  el("refresh").onclick = load;
+  el("forget").onclick = () => {
+    localStorage.removeItem("dibs.tickets");
+    localStorage.removeItem("dibs.current");
+    location.hash = "";
+    el("view").hidden = true;
+    choose();
+  };
+
+  el("taken").onclick = async () => {
+    const res = await api("POST", `/v1/assignments/${current.id}/reassign`,
+                          { token: sentTicket(), body: {}, idempotencyKey: newKey() });
+    if (!res.ok) { message("result", "err", errorHtml(res)); return; }
+    saveTicket(res.data);
+    location.hash = "id=" + res.data.id;
+    choose(); await load();
+    message("result", "ok", `Sorry about that. Your new spot is <strong>${esc(res.data.spot.label)}, Level ${res.data.spot.level}</strong>,
+      with ${money(res.data.creditCents)} credit. A new ticket replaced the old one.`);
+  };
+
+  choose();
+  load();
+</script>
+</body>
+</html>

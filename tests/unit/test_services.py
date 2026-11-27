@@ -1,0 +1,158 @@
+"""Use-case tests: the service layer against the in-memory double - no HTTP, no
+database. They pin behaviour at the use-case grain."""
+
+import threading
+
+from dibs.service.outcome import Caller
+from dibs.service.support import idempotent_request
+
+from conftest import GARAGE, OTHER_GARAGE
+
+ENTRY = Caller("kiosk", "kiosk:lane-1", GARAGE, frozenset({"assignments:create"}))
+
+
+def ticket_caller(assignment):
+    return Caller("ticket", f"assignment:{assignment['id']}", GARAGE, frozenset({"ticket"}),
+                  assignment_id=assignment["id"], visit_id=assignment["visitId"])
+
+
+def create(services, key="key-0001", ev=False, accessible=False, caller=ENTRY, garage=GARAGE):
+    body = '{"needs":{"evCharger":%s}}' % ("true" if ev else "false")
+    request = idempotent_request(caller, key, "createAssignment", garage, body)
+    return services.assignments.create(caller, garage, accessible, ev, request)
+
+
+# --- createAssignment ---------------------------------------------------------------------
+
+def test_assigns_the_best_ranked_matching_spot(services):
+    first = create(services, "key-0001")
+    second = create(services, "key-0002")
+    assert first.ok and first.value["spot"]["label"] == "R-01" and first.value["ticket"].startswith("eyJ")
+    assert second.value["spot"]["label"] == "R-02"
+
+
+def test_ev_driver_gets_the_charger_then_no_matching_spot(services):
+    assert create(services, "key-ev01", ev=True).value["spot"]["label"] == "E-01"
+    outcome = create(services, "key-ev02", ev=True)
+    assert (outcome.ok, outcome.code) == (False, "NO_MATCHING_SPOT")
+
+
+def test_garage_full(services):
+    for i in range(3):
+        assert create(services, f"key-full{i}").ok
+    outcome = create(services, "key-full9")
+    assert outcome.code == "NO_MATCHING_SPOT"  # the EV and accessible spots are still free
+    create(services, "key-fullev", ev=True)
+    create(services, "key-fullac", accessible=True)
+    assert create(services, "key-full10").code == "GARAGE_FULL"
+
+
+def test_the_log_counts_the_spots_left_after_each_assignment(services, caplog):
+    caplog.set_level("INFO", logger="dibs.service.assignments")
+    create(services, "key-left1")
+    create(services, "key-left2")
+    create(services, "key-left2")  # a replay assigns nothing, so it logs nothing
+    lines = [r for r in caplog.records if r.getMessage() == "spot assigned"]
+    assert [r.spots_left for r in lines] == [4, 3]  # the test garage has 5 spots
+
+
+def test_same_key_replays_the_same_ticket_and_takes_one_spot(services, db):
+    first = create(services, "key-retry1")
+    again = create(services, "key-retry1")
+    assert again.replayed and again.value == first.value
+    held = [s for s in db.state.spots.values() if s.held_by]
+    assert len(held) == 1
+
+
+def test_a_stored_failure_is_replayed_too(services):
+    for i in range(3):
+        create(services, f"key-fill{i}")
+    first = create(services, "key-late1")
+    again = create(services, "key-late1")
+    assert (first.code, again.code, again.replayed) == ("NO_MATCHING_SPOT", "NO_MATCHING_SPOT", True)
+
+
+def test_same_key_different_body_is_a_client_bug(services):
+    create(services, "key-reuse1", ev=False)
+    outcome = create(services, "key-reuse1", ev=True)
+    assert outcome.code == "IDEMPOTENCY_KEY_REUSE"
+
+
+def test_same_key_from_another_kiosk_is_not_a_replay(services):
+    create(services, "key-shared1")
+    other = Caller("kiosk", "kiosk:lane-2", GARAGE, frozenset({"assignments:create"}))
+    assert create(services, "key-shared1", caller=other).code == "IDEMPOTENCY_KEY_REUSE"
+
+
+def test_kiosk_cannot_assign_in_another_garage(services):
+    outcome = create(services, "key-other1", garage=OTHER_GARAGE)
+    assert outcome.code == "FORBIDDEN"
+
+
+def test_eight_simultaneous_clicks_make_one_assignment(services, db):
+    results, barrier = [], threading.Barrier(8)
+
+    def click():
+        barrier.wait()
+        results.append(create(services, "key-double"))
+
+    threads = [threading.Thread(target=click) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len({r.value["id"] for r in results}) == 1
+    assert sum(r.replayed for r in results) == 7
+    assert len(db.state.assignments) == 1
+
+
+# --- per-user authorization: a ticket acts only on its own visit ---------------------------------
+
+def test_a_ticket_sees_only_its_own_assignment(services):
+    mine, theirs = create(services, "key-mine01").value, create(services, "key-their1").value
+    me = ticket_caller(mine)
+    assert services.assignments.get(me, mine["id"]).ok
+    assert services.assignments.get(me, theirs["id"]).code == "NOT_FOUND"
+    request = idempotent_request(me, "key-steal1", "reassignAssignment", theirs["id"], "{}")
+    assert services.assignments.reassign(me, theirs["id"], request).code == "NOT_FOUND"
+
+
+def test_kiosk_of_another_garage_cannot_see_an_assignment(services):
+    mine = create(services, "key-mine02").value
+    stranger = Caller("kiosk", "kiosk:x", OTHER_GARAGE, frozenset({"assignments:create"}))
+    assert services.assignments.get(stranger, mine["id"]).code == "NOT_FOUND"
+
+
+# --- reassign ------------------------------------------------------------------------------------
+
+def test_reassign_gives_a_new_spot_new_ticket_and_credit(services, db):
+    first = create(services, "key-rea001").value
+    me = ticket_caller(first)
+    request = idempotent_request(me, "key-rea002", "reassignAssignment", first["id"], "{}")
+    outcome = services.assignments.reassign(me, first["id"], request)
+    new = outcome.value
+    assert outcome.ok and new["spot"]["label"] == "R-02" and new["creditCents"] == 200
+    assert new["ticket"] != first["ticket"] and new["visitId"] == first["id"]
+    assert services.assignments.get(me, first["id"]).value["status"] == "REASSIGNED"
+    flagged = next(s for s in db.state.spots.values() if s.label == "R-01" and s.garage_id == GARAGE)
+    assert not flagged.in_service
+    assert services.assignments.reassign(me, first["id"], request).replayed
+
+
+def test_reassign_with_nowhere_to_go_keeps_the_original(services, db):
+    first = create(services, "key-only01").value
+    create(services, "key-only02")
+    create(services, "key-only03")
+    me = ticket_caller(first)
+    request = idempotent_request(me, "key-only04", "reassignAssignment", first["id"], "{}")
+    outcome = services.assignments.reassign(me, first["id"], request)
+    assert outcome.code == "NO_MATCHING_SPOT"
+    assert services.assignments.get(me, first["id"]).value["status"] == "ASSIGNED"
+
+
+# --- availability ---------------------------------------------------------------------------------
+
+def test_availability_reports_held_and_free(services):
+    create(services, "key-avail1")
+    totals = services.garages.availability(ENTRY, GARAGE).value["totals"]
+    assert (totals["held"], totals["free"], totals["total"]) == (1, 4, 5)

@@ -1,0 +1,117 @@
+# docker compose up --build
+#
+#   http://localhost:8080        test front end
+#   http://localhost:8000        the Dibs API
+
+name: dibs
+
+x-dibs-image: &dibs-image
+  image: dibs:local
+  pull_policy: never
+
+x-dibs-env: &dibs-env
+  DATABASE_URL: postgresql+psycopg://dibs@db:5432/dibs
+  DATABASE_PASSWORD_FILE: /run/secrets/dibs/db_password
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  JWT_AUDIENCE: https://api.dibs.example
+  IDP_ISSUER: https://id.dibs.example
+  TICKET_ISSUER: https://api.dibs.example/tickets
+
+services:
+  keys:
+    image: dibs:local
+    build:
+      context: .
+      target: runtime
+    command: ["python", "-m", "dibs.tools.keys", "/run/secrets/dibs", "/run/secrets/idp"]
+    volumes:
+      - secrets:/run/secrets/dibs
+      - idp-secrets:/run/secrets/idp
+    restart: "no"
+
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: dibs
+      POSTGRES_USER: dibs
+      POSTGRES_PASSWORD_FILE: /run/secrets/dibs/db_password
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - secrets:/run/secrets/dibs:ro
+    depends_on:
+      keys: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dibs -d dibs"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  migrate:
+    <<: *dibs-image
+    command: ["sh", "-c", "python -m dibs.data.migrate && python -m dibs.data.seed"]
+    environment: *dibs-env
+    volumes:
+      - secrets:/run/secrets/dibs:ro
+    depends_on:
+      db: { condition: service_healthy }
+    restart: "no"
+
+  api:
+    <<: *dibs-image
+    command: ["python", "-m", "dibs"]
+    environment:
+      <<: *dibs-env
+      PORT: "8000"
+      IDP_PUBLIC_KEY_FILE: /run/secrets/dibs/idp_public.pem
+      TICKET_PRIVATE_KEY_FILE: /run/secrets/dibs/ticket_private.pem
+      TICKET_PUBLIC_KEY_FILE: /run/secrets/dibs/ticket_public.pem
+      CORS_ORIGINS: http://localhost:8080
+      SPOT_LOCKING: ${SPOT_LOCKING:-pessimistic}
+      DEMO_RACE_DELAY_MS: ${DEMO_RACE_DELAY_MS:-0}
+    volumes:
+      - secrets:/run/secrets/dibs:ro
+    ports:
+      - "8000:8000"
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/ready', timeout=3)"]
+      interval: 5s
+      timeout: 4s
+      retries: 10
+
+  demo:
+    <<: *dibs-image
+    command: ["python", "demo/app.py"]
+    environment:
+      PORT: "8080"
+      IDP_PRIVATE_KEY_FILE: /run/secrets/idp/idp_private.pem
+      IDP_ISSUER: https://id.dibs.example
+      JWT_AUDIENCE: https://api.dibs.example
+      API_PUBLIC_URL: http://localhost:8000
+    volumes:
+      - idp-secrets:/run/secrets/idp:ro
+    ports:
+      - "8080:8080"
+    depends_on:
+      keys: { condition: service_completed_successfully }
+    restart: unless-stopped
+
+  tools:
+    image: dibs:dev
+    build:
+      context: .
+      target: dev
+    profiles: ["tools"]
+    environment:
+      <<: *dibs-env
+      DIBS_API: http://api:8000
+      DIBS_IDP: http://demo:8080
+    volumes:
+      - secrets:/run/secrets/dibs:ro
+
+volumes:
+  pgdata:
+  secrets:
+  idp-secrets:

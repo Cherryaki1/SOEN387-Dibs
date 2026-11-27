@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dibs test front end</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/config.js"></script>
+  <script src="/app.js"></script>
+</head>
+<body>
+<header>
+  <strong>Dibs</strong>
+  <nav>
+    <a href="/" aria-current="page">Home</a>
+    <a href="/entry.html">Entry kiosk</a>
+    <a href="/driver.html">Driver phone</a>
+  </nav>
+</header>
+<main>
+  <div class="panel">
+    <h1>Dibs: your exact spot, reserved at the gate</h1>
+    <p class="hint">A test front end that plays the clients of the Dibs service. The service itself is
+      headless: these pages only call its published API, described by <code>openapi/dibs-openapi-v1.0.yaml</code>.</p>
+  </div>
+  <div class="cards">
+    <div class="card"><a href="/entry.html">1. Entry kiosk</a><p>Press the button: Dibs assigns and holds the best
+      free spot that matches your needs, and prints a ticket.</p></div>
+    <div class="card"><a href="/driver.html">2. Driver phone</a><p>Your ticket: see your spot, or report it
+      taken.</p></div>
+  </div>
+</main>
+</body>
+</html>

@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dibs entry kiosk</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/config.js"></script>
+  <script src="/app.js"></script>
+</head>
+<body>
+<header>
+  <strong>Dibs</strong>
+  <nav>
+    <a href="/">Home</a>
+    <a href="/entry.html" aria-current="page">Entry kiosk</a>
+    <a href="/driver.html">Driver phone</a>
+  </nav>
+</header>
+<main>
+  <div class="panel">
+    <h1>Entry kiosk</h1>
+    <p class="hint">Simulates the gate's kiosk (an entry-kiosk token with scope <code>assignments:create</code>).</p>
+    <p>
+      <label>Garage <select id="garage"></select></label>
+      <label>Lane <select id="lane"><option>lane-1</option><option>lane-2</option></select></label>
+    </p>
+    <p>
+      <label><input type="checkbox" id="ev"> I need an EV charger</label>
+      <label><input type="checkbox" id="accessible"> I need an accessible spot</label>
+    </p>
+    <button class="primary" id="press">Press for a spot</button>
+    <button id="retry" disabled title="Resend the last request with the SAME Idempotency-Key">
+      Kiosk timed out: retry with the same key</button>
+    <div id="result"></div>
+  </div>
+
+  <div class="panel" id="ticket-panel" hidden>
+    <h2>Your ticket</h2>
+    <div class="big-spot" id="spot"></div>
+    <dl class="kv" id="details"></dl>
+    <p><a id="phone" href="#">Open this ticket on my phone</a></p>
+    <details><summary>The ticket (a signed JWT; the QR code would carry this)</summary>
+      <textarea id="ticket" readonly></textarea></details>
+  </div>
+</main>
+<script>
+  garageOptions("garage");
+  let lastRequest = null;
+
+  async function send(request) {
+    const token = await getToken("entry-kiosk", request.garage, request.lane);
+    const res = await api("POST", `/v1/garages/${request.garage}/assignments`,
+                          { token, body: request.body, idempotencyKey: request.key });
+    el("retry").disabled = false;
+    if (!res.ok) {
+      message("result", "err", errorHtml(res));
+      return;
+    }
+    const a = res.data;
+    saveTicket(a);
+    message("result", "ok", res.replayed
+      ? `Replayed: the service recognized the retry (<code>Idempotency-Replayed: true</code>) and returned the same ticket. No second spot was taken.`
+      : `Spot assigned (201). Idempotency-Key <code>${esc(request.key)}</code>.`);
+    el("ticket-panel").hidden = false;
+    el("spot").textContent = `Your spot: ${a.spot.label}, Level ${a.spot.level}`;
+    el("details").innerHTML = `
+      <dt>Assignment</dt><dd class="mono">${esc(a.id)}</dd>
+      <dt>Zone</dt><dd>${esc(a.spot.zone)}</dd>
+      <dt>Features</dt><dd>${esc(a.spot.features.join(", ") || "regular")}</dd>
+      <dt>Entered</dt><dd>${esc(when(a.enteredAt))}</dd>`;
+    el("ticket").value = a.ticket;
+    el("phone").href = `/driver.html#id=${encodeURIComponent(a.id)}`;
+  }
+
+  el("press").onclick = () => {
+    lastRequest = {
+      garage: el("garage").value,
+      lane: el("lane").value,
+      key: newKey(),
+      body: { needs: { accessible: el("accessible").checked, evCharger: el("ev").checked } },
+    };
+    send(lastRequest);
+  };
+  el("retry").onclick = () => lastRequest && send(lastRequest);
+</script>
+</body>
+</html>
