@@ -57,7 +57,7 @@ class Settings:
     demo_race_delay_ms: int = 0
 
     cors_origins: tuple = ()
-    contract_path: str = str(ROOT / "openapi" / "dibs-openapi-v1.0.yaml")
+    contract_path: str = str(ROOT / "openapi" / "dibs-openapi.yaml")
 
     @classmethod
     def from_env(cls):

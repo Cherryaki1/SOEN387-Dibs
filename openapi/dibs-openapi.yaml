@@ -1,0 +1,1072 @@
+openapi: 3.1.0
+info:
+  title: Dibs
+  version: 1.1.0
+  description: >
+    Dibs assigns and reserves one exact, numbered parking spot to every vehicle
+    that enters a gated garage. It is called by the garage's entry and exit
+    kiosks, by the driver's phone (holding the ticket printed at entry), and by
+    operator dashboards.
+
+
+    **Contract-first.** This document is the source of truth. The service is one
+    attempt to satisfy it, and the conformance suites in `conformance/` judge
+    that attempt without reading the service's code.
+
+
+    **Versioning.** The major version is in the path (`/v1/`). A breaking change
+    would become `/v2/`; `/v1/` only ever grows. v1.1 is a backward-compatible
+    extension of v1.0 (`openapi/dibs-openapi-v1.0.yaml`): it adds payments, the
+    exit gate, check-in and operator operations, plus new optional response
+    fields, one new assignment status (`RELEASED_UNPAID`) and new error codes.
+    Nothing that v1.0 described was removed, renamed or tightened.
+
+
+    **Evolution policy.** Request bodies are strict (`additionalProperties:
+    false`): an unknown field is a client bug and is rejected with 422.
+    Response bodies are evolvable: clients MUST ignore fields they do not know,
+    MUST tolerate status values not listed in this version, and MUST treat an
+    unrecognized error code as non-retryable.
+
+
+    **Error model.** Every error response is an `Error` object whose `error`
+    field is a stable, machine-readable code (never prose). The status code
+    routes coarsely (4xx: fix the request, 5xx: the service failed, retry with
+    the same Idempotency-Key). The catalog, with retryability:
+
+
+    | code | status | retryable | meaning |
+
+    |---|---|---|---|
+
+    | MALFORMED_REQUEST | 400 | no | the body is not valid JSON |
+
+    | SIGNATURE_INVALID | 400 | no | a webhook's signature is missing, stale or wrong |
+
+    | UNAUTHENTICATED | 401 | no (get a valid token) | the ticket or token is missing, expired or invalid |
+
+    | FORBIDDEN | 403 | no | the token is valid but may not do this (scope, or another garage) |
+
+    | NOT_FOUND | 404 | no | no such resource, or the ticket does not match it |
+
+    | METHOD_NOT_ALLOWED | 405 | no | the path exists but not with this method |
+
+    | GARAGE_FULL | 409 | no (same key replays it; retry later with a new key) | no free spot at all |
+
+    | NO_MATCHING_SPOT | 409 | no (as above) | spots are free, but none match the driver's needs |
+
+    | INVALID_STATE | 409 | no | the action does not fit the assignment's current state |
+
+    | REASSIGN_LIMIT_REACHED | 409 | no | this visit has used all its reassignments |
+
+    | NOT_PAID | 409 | no | the ticket was scanned at the exit before payment |
+
+    | TICKET_ALREADY_USED | 409 | no | the ticket already opened the exit gate |
+
+    | PAYLOAD_TOO_LARGE | 413 | no | the body is larger than 16 KiB |
+
+    | VALIDATION_FAILED | 422 | no | the body or a parameter violates its schema |
+
+    | IDEMPOTENCY_KEY_REQUIRED | 422 | no | the Idempotency-Key header is missing or malformed |
+
+    | IDEMPOTENCY_KEY_REUSE | 422 | no (a client bug: investigate) | the same key was sent with a different request |
+
+    | RATE_LIMITED | 429 | yes, after Retry-After | too many requests for this kiosk or visit |
+
+    | INTERNAL_ERROR | 500 | yes, with the same Idempotency-Key | the service failed |
+
+    | CONCURRENCY_CONFLICT | 503 | yes, with the same Idempotency-Key | the request lost a race and could not be completed |
+
+    | SERVICE_UNAVAILABLE | 503 | yes, after Retry-After | a dependency (the database) is unreachable |
+
+
+    **Correlation.** Every response carries `X-Request-Id`. A caller may send
+    its own `X-Request-Id` (8-64 characters of `[A-Za-z0-9._-]`) to have it
+    used in the service's logs; otherwise the service generates one.
+  contact:
+    name: Dibs (SOEN 387 project)
+servers:
+  - url: http://localhost:8000
+    description: Local development (docker compose up)
+
+tags:
+  - name: Garages
+  - name: Assignments
+  - name: Payments
+  - name: Operators
+  - name: Webhooks
+
+security:
+  - bearerAuth: []
+
+paths:
+  /v1/garages/{garageId}:
+    get:
+      tags: [Garages]
+      operationId: getGarage
+      summary: Describe a garage (levels, zones, tariff)
+      description: >
+        Safe. Requires scope `availability:read`. Kiosks, operators and tickets
+        may only read their own garage.
+      parameters:
+        - $ref: "#/components/parameters/GarageIdPath"
+      responses:
+        "200":
+          description: The garage.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/X-Request-Id" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Garage" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/garages/{garageId}/availability:
+    get:
+      tags: [Garages]
+      operationId: getAvailability
+      summary: Free, held, parked and out-of-service counts per level and zone
+      description: >
+        Safe. Requires scope `availability:read`. The counts are a
+        point-in-time observation, not a promise: a spot counted as free may be
+        assigned to another car before this caller acts on it. Only
+        `POST /v1/garages/{garageId}/assignments` reserves a spot.
+      parameters:
+        - $ref: "#/components/parameters/GarageIdPath"
+      responses:
+        "200":
+          description: The availability snapshot.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/X-Request-Id" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Availability" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/garages/{garageId}/assignments:
+    post:
+      tags: [Assignments]
+      operationId: createAssignment
+      summary: Assign the best free spot that matches the driver's needs, and hold it
+      description: >
+        Called by an entry kiosk (scope `assignments:create`, and the kiosk's
+        token must belong to this garage). Picks the best-ranked free spot that
+        matches `needs` and holds it for this car until the car exits.
+
+
+        NOT safe and not naturally idempotent: every call takes a scarce spot.
+        That is why the `Idempotency-Key` header is required. A repeated
+        request with the same key and the same body is recognized as a repeat
+        and answered with the stored outcome of the first attempt (same status,
+        same body, including a stored 409), and never takes a second spot. A
+        timed-out kiosk MUST retry with the same key; a fresh key is a new car.
+        Keys are retained for at least 24 hours. The same key with a different
+        body (or from a different caller, or on a different operation) is
+        rejected with 422 IDEMPOTENCY_KEY_REUSE.
+
+
+        Accessible spots are only given to drivers who need one, and EV-charger
+        spots only to EVs; a regular driver never takes a scarce spot.
+
+
+        The response carries the `ticket`: a signed token (JWT, RS256) that the
+        driver's phone sends as its Bearer token for this one visit. No account
+        is needed.
+      parameters:
+        - $ref: "#/components/parameters/GarageIdPath"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateAssignmentRequest" }
+            example:
+              needs: { accessible: false, evCharger: true }
+      responses:
+        "201":
+          description: >
+            The spot is assigned and held. The body is the receipt; the
+            `ticket` is the driver's proof for this visit.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/X-Request-Id" }
+            Location:
+              description: The new assignment's URL.
+              schema: { type: string }
+            Idempotency-Replayed:
+              $ref: "#/components/headers/Idempotency-Replayed"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AssignmentWithTicket" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: >
+            GARAGE_FULL (no free spot at all) or NO_MATCHING_SPOT (spots are
+            free, but none match the driver's needs, e.g. every EV charger is
+            taken). Not retryable with the same key: the stored outcome is
+            replayed.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/X-Request-Id" }
+            Idempotency-Replayed:
+              $ref: "#/components/headers/Idempotency-Replayed"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "422": { $ref: "#/components/responses/UnprocessableIdempotent" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/InternalError" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+    get:
+      tags: [Operators]
+      operationId: listAssignments
+      summary: List a garage's assignments (operator dashboard)
+      description: >
+        Safe. Operators only (scope `assignments:read`), for their own garage.
+        Typical use: `?status=RELEASED_UNPAID` lists tickets an attendant let
+        out without payment. Added in v1.1.
+      parameters:
+        - $ref: "#/components/parameters/GarageIdPath"
+        - name: status
+          in: query
+          required: false
+          description: Only assignments in this status.
+          schema: { $ref: "#/components/schemas/AssignmentStatus" }
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+      responses:
+        "200":
+          description: The assignments, most recent first.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/X-Request-Id" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AssignmentList" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/garages/{garageId}/spots:
+    get:
+      tags: [Operators]
+      operationId: listSpots
+      summary: List a garage's spots and their state (operator dashboard)
+      description: Safe. Operators only (scope `spots:manage`). Added in v1.1.
+      parameters:
+        - $ref: "#/components/parameters/GarageIdPath"
+      responses:
+        "200":
+          description: Every spot in the garage, best-ranked first.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/X-Request-Id" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SpotList" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/garages/{garageId}/spots/{spotId}/restore:
+    post:
+      tags: [Operators]
+      operationId: restoreSpot
+      summary: Put a spot that was reported taken back into service
+      description: >
+        Operators only (scope `spots:manage`). Idempotent by meaning: restoring
+        a spot that is already in service changes nothing and returns the same
+        spot. Added in v1.1.
+      parameters:
+        - $ref: "#/components/parameters/GarageIdPath"
+        - $ref: "#/components/parameters/SpotIdPath"
+      responses:
+        "200":
+          description: The spot, in service.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/X-Request-Id" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Spot" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/assignments/{assignmentId}:
+    get:
+      tags: [Assignments]
+      operationId: getAssignment
+      summary: The current state of one assignment (spot, status, exit deadline)
+      description: >
+        Safe. Callable by the ticket holder (their own assignment only), or by
+        a kiosk or operator of the same garage. A kiosk that timed out while
+        creating an assignment can use this, or simply retry the POST with the
+        same Idempotency-Key. Never returns the ticket.
+      parameters:
+        - $ref: "#/components/parameters/AssignmentIdPath"
+      responses:
+        "200":
+          description: The assignment.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/X-Request-Id" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Assignment" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/assignments/{assignmentId}/reassign:
+    post:
+      tags: [Assignments]
+      operationId: reassignAssignment
+      summary: '"My spot is taken": flag the spot and hold a new one'
+      description: >
+        Ticket holder only (their own assignment). Allowed only while the
+        assignment is ASSIGNED and the driver has not checked in. The old spot
+        is taken out of service (an operator restores it), the old assignment
+        ends as REASSIGNED, and a new assignment with a new ticket is created
+        for the same visit. The visit keeps its original `enteredAt` (the fee
+        does not restart) and earns the garage's compensation credit. A visit
+        can be reassigned at most 3 times.
+
+
+        NOT safe and not naturally idempotent (it takes a new spot), so the
+        `Idempotency-Key` header is required, with the same promise as
+        createAssignment.
+      parameters:
+        - $ref: "#/components/parameters/AssignmentIdPath"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ReassignRequest" }
+      responses:
+        "201":
+          description: The new assignment, with its new ticket.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/X-Request-Id" }
+            Location:
+              description: The new assignment's URL.
+              schema: { type: string }
+            Idempotency-Replayed:
+              $ref: "#/components/headers/Idempotency-Replayed"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AssignmentWithTicket" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: >
+            INVALID_STATE (e.g. reassign after paying or after check-in),
+            REASSIGN_LIMIT_REACHED, GARAGE_FULL or NO_MATCHING_SPOT. When no
+            other spot exists the driver keeps the original assignment.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/X-Request-Id" }
+            Idempotency-Replayed:
+              $ref: "#/components/headers/Idempotency-Replayed"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "422": { $ref: "#/components/responses/UnprocessableIdempotent" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/InternalError" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+
+  /v1/assignments/{assignmentId}/check-in:
+    post:
+      tags: [Assignments]
+      operationId: checkIn
+      summary: The driver confirms they parked in the assigned spot
+      description: >
+        Ticket holder only. Idempotent by meaning: checking in twice leaves the
+        same state and returns the same `checkedInAt`. After check-in the spot
+        counts as parked and the assignment can no longer be reassigned.
+        Added in v1.1.
+      parameters:
+        - $ref: "#/components/parameters/AssignmentIdPath"
+      responses:
+        "200":
+          description: The assignment, checked in.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/X-Request-Id" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Assignment" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+
+  /v1/assignments/{assignmentId}/payment:
+    post:
+      tags: [Payments]
+      operationId: startPayment
+      summary: Start paying for this visit (the fee is computed now)
+      description: >
+        Ticket holder only. Idempotent by meaning: there is at most one payment
+        per ticket. The first call freezes the fee, saves the payment and a
+        "create checkout" task in one transaction, and answers 202 at once; the
+        payment provider is called later by a background worker, never while
+        the driver waits. Every later call returns the same payment (the same
+        checkout page), so tapping "Pay" twice never charges twice.
+
+
+        Poll `GET .../payment` every 2 seconds (honoring Retry-After if
+        rate limited) until `nextAction` is `OPEN_CHECKOUT`, then open
+        `checkoutUrl`. If the provider stays
+        unreachable for about 60 seconds the payment becomes
+        PROVIDER_UNAVAILABLE and `nextAction` is `SEE_ATTENDANT`; calling this
+        operation again later starts a fresh checkout for the same payment.
+        Added in v1.1.
+      parameters:
+        - $ref: "#/components/parameters/AssignmentIdPath"
+      responses:
+        "200":
+          description: The payment already succeeded (nothing more to do).
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/X-Request-Id" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Payment" }
+        "202":
+          description: The payment exists and its checkout is being prepared or is open.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/X-Request-Id" }
+            Location:
+              description: The payment's URL.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Payment" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+    get:
+      tags: [Payments]
+      operationId: getPayment
+      summary: The state of this ticket's payment
+      description: Safe. Ticket holder, or a kiosk or operator of the same garage. Added in v1.1.
+      parameters:
+        - $ref: "#/components/parameters/AssignmentIdPath"
+      responses:
+        "200":
+          description: The payment.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/X-Request-Id" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Payment" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/assignments/{assignmentId}/exit:
+    post:
+      tags: [Assignments]
+      operationId: exitGarage
+      summary: The car leaves; the gate opens and the spot is released
+      description: >
+        Called by an exit kiosk of the same garage (scope `assignments:exit`)
+        with the ticket it scanned in the body, which proves the car holds this
+        assignment. Allowed once the assignment is PAID; the assignment
+        becomes EXITED and its spot is free for the next car.
+
+
+        Idempotent for retries: the kiosk may repeat the call for 60 seconds
+        after a successful exit and gets the same 200 (same `exitedAt`). After
+        that the ticket is spent and a new scan is refused with 409
+        TICKET_ALREADY_USED, so an old ticket cannot open the gate for another
+        car. Added in v1.1.
+      parameters:
+        - $ref: "#/components/parameters/AssignmentIdPath"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ExitRequest" }
+      responses:
+        "200":
+          description: The car may leave. `gate` is OPEN.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/X-Request-Id" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ExitResult" }
+        "400": { $ref: "#/components/responses/Malformed" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: NOT_PAID, TICKET_ALREADY_USED or INVALID_STATE. The gate stays closed.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/X-Request-Id" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+
+  /v1/assignments/{assignmentId}/attendant-release:
+    post:
+      tags: [Operators]
+      operationId: attendantRelease
+      summary: The attendant lets the car out without payment (the human step)
+      description: >
+        Operators only (scope `assignments:release`), for their own garage.
+        Used when the payment provider is down and the driver cannot pay. The
+        spot is released, the assignment becomes RELEASED_UNPAID and appears in
+        the unpaid list; the driver can still pay later with the same ticket,
+        which moves the assignment to EXITED. Idempotent by meaning. If the
+        assignment was already PAID it simply exits. Added in v1.1.
+      parameters:
+        - $ref: "#/components/parameters/AssignmentIdPath"
+      responses:
+        "200":
+          description: The car may leave.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/X-Request-Id" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ExitResult" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+
+  /v1/webhooks/stripe:
+    post:
+      tags: [Webhooks]
+      operationId: stripeWebhook
+      summary: Payment confirmations from the payment provider (Stripe)
+      description: >
+        Called by Stripe, not by Dibs clients. Authenticated by the
+        `Stripe-Signature` header (HMAC-SHA256 over `timestamp.body` with the
+        webhook signing secret; timestamps older than 5 minutes are refused).
+        A forged or replayed message is rejected with 400 SIGNATURE_INVALID.
+        Delivery may repeat; handling is idempotent (a payment that already
+        succeeded stays succeeded). Event types other than
+        `checkout.session.completed` are acknowledged and ignored. Added in v1.1.
+      security: []
+      parameters:
+        - name: Stripe-Signature
+          in: header
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/StripeEvent" }
+      responses:
+        "200":
+          description: Received.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/X-Request-Id" }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [received]
+                properties:
+                  received: { type: boolean }
+        "400":
+          description: SIGNATURE_INVALID or MALFORMED_REQUEST.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/X-Request-Id" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: >
+        An RS256-signed JWT. Kiosk and operator tokens are issued by the
+        garage operator's identity provider (Dibs holds only its public key)
+        and carry `sub`, `garage`, `scope`, `iss`, `aud` and `exp`. Driver
+        tickets are issued by Dibs itself at entry and carry `sub`
+        (`assignment:<id>`), `garage`, `visit`, `scope`, `iss`, `aud` and `exp`.
+        Dibs pins the algorithm (RS256 only) and checks the signature, issuer,
+        audience and expiry on every request. Scopes:
+        `availability:read`, `assignments:create` (entry kiosk),
+        `assignments:exit` (exit kiosk), `assignments:read`,
+        `assignments:release`, `spots:manage` (operator), `ticket` (driver).
+
+  parameters:
+    GarageIdPath:
+      name: garageId
+      in: path
+      required: true
+      schema: { $ref: "#/components/schemas/GarageId" }
+    SpotIdPath:
+      name: spotId
+      in: path
+      required: true
+      schema: { $ref: "#/components/schemas/SpotId" }
+    AssignmentIdPath:
+      name: assignmentId
+      in: path
+      required: true
+      schema: { $ref: "#/components/schemas/AssignmentId" }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: >
+        A unique client-generated token naming one attempt (a UUID is fine).
+        "The same attempt" means the same key, the same caller, the same
+        operation and the same body. Retained for at least 24 hours.
+      # Exactly v1.0's rule. Adding a character pattern would refuse keys v1.0
+      # accepted: a breaking change, not allowed in /v1/.
+      schema: { type: string, minLength: 8, maxLength: 128 }
+
+  headers:
+    X-Request-Id:
+      description: The correlation id of this request, as it appears in the service's logs.
+      schema: { type: string }
+    Idempotency-Replayed:
+      description: >
+        "true" when this response is the stored outcome of an earlier attempt.
+        A courtesy diagnostic: clients must behave the same with or without it.
+      schema: { type: string, enum: ["true"] }
+    Retry-After:
+      description: Seconds to wait before retrying.
+      schema: { type: integer, minimum: 0 }
+
+  responses:
+    Malformed:
+      description: MALFORMED_REQUEST (the body is not valid JSON). Not retryable.
+      headers:
+        X-Request-Id: { $ref: "#/components/headers/X-Request-Id" }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Unauthenticated:
+      description: UNAUTHENTICATED. The ticket or token is missing, expired or invalid. Not retryable as-is.
+      headers:
+        X-Request-Id: { $ref: "#/components/headers/X-Request-Id" }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Forbidden:
+      description: >
+        FORBIDDEN. The caller is known but may not do this: a missing scope, a
+        kiosk or operator of another garage, or a ticket for another visit.
+        Not retryable.
+      headers:
+        X-Request-Id: { $ref: "#/components/headers/X-Request-Id" }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    NotFound:
+      description: NOT_FOUND. No such resource, or the ticket does not match it. Not retryable.
+      headers:
+        X-Request-Id: { $ref: "#/components/headers/X-Request-Id" }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Conflict:
+      description: INVALID_STATE. The action does not fit the current state. Not retryable.
+      headers:
+        X-Request-Id: { $ref: "#/components/headers/X-Request-Id" }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    ValidationFailed:
+      description: VALIDATION_FAILED. The body or a parameter violates its schema. Not retryable.
+      headers:
+        X-Request-Id: { $ref: "#/components/headers/X-Request-Id" }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    UnprocessableIdempotent:
+      description: >
+        VALIDATION_FAILED, IDEMPOTENCY_KEY_REQUIRED (header missing or not
+        8-128 characters) or IDEMPOTENCY_KEY_REUSE (same key, different
+        request: a client bug, do not retry). Not retryable.
+      headers:
+        X-Request-Id: { $ref: "#/components/headers/X-Request-Id" }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    RateLimited:
+      description: RATE_LIMITED. Retry after the number of seconds in Retry-After.
+      headers:
+        X-Request-Id: { $ref: "#/components/headers/X-Request-Id" }
+        Retry-After: { $ref: "#/components/headers/Retry-After" }
+        X-RateLimit-Limit:
+          description: Requests allowed per window.
+          schema: { type: integer }
+        X-RateLimit-Remaining:
+          description: Requests left in the current window.
+          schema: { type: integer }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    InternalError:
+      description: INTERNAL_ERROR. Retry with the same Idempotency-Key.
+      headers:
+        X-Request-Id: { $ref: "#/components/headers/X-Request-Id" }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Unavailable:
+      description: >
+        SERVICE_UNAVAILABLE (a dependency is down; see Retry-After) or
+        CONCURRENCY_CONFLICT (the request lost a race and gave up). Retry with
+        the same Idempotency-Key.
+      headers:
+        X-Request-Id: { $ref: "#/components/headers/X-Request-Id" }
+        Retry-After: { $ref: "#/components/headers/Retry-After" }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+
+  schemas:
+    GarageId:
+      type: string
+      pattern: "^grg_[A-Za-z0-9]{1,32}$"
+      description: Opaque garage id, e.g. grg_12. A name, not a description.
+    SpotId:
+      type: string
+      pattern: "^spt_[A-Za-z0-9]{1,32}$"
+      description: >
+        Opaque spot id, e.g. spt_0417. It never changes; the label drivers see
+        ("B-17") is a separate field that may change if the garage is repainted.
+    AssignmentId:
+      type: string
+      pattern: "^asg_[A-Za-z0-9]{6,32}$"
+      description: Opaque assignment id, e.g. asg_8Hq2Zt.
+    PaymentId:
+      type: string
+      pattern: "^pay_[A-Za-z0-9]{6,32}$"
+    Timestamp:
+      type: string
+      format: date-time
+      pattern: "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?Z$"
+      description: An RFC 3339 timestamp in UTC.
+    Cents:
+      type: integer
+      minimum: 0
+      description: An amount of money in the garage's currency, in cents.
+
+    Needs:
+      type: object
+      additionalProperties: false
+      description: What the driver needs from a spot. Omitted fields mean false.
+      properties:
+        accessible:
+          type: boolean
+          default: false
+          description: The driver needs an accessible spot (permit holders).
+        evCharger:
+          type: boolean
+          default: false
+          description: The car needs an EV charger.
+
+    CreateAssignmentRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        needs: { $ref: "#/components/schemas/Needs" }
+
+    ReassignRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        note:
+          type: string
+          maxLength: 200
+          description: Optional free text from the driver (e.g. "a red car is in B-17").
+
+    ExitRequest:
+      type: object
+      additionalProperties: false
+      required: [ticket]
+      properties:
+        ticket:
+          type: string
+          minLength: 20
+          maxLength: 4096
+          description: The ticket scanned from the driver's QR code.
+
+    SpotFeature:
+      type: string
+      description: "Known values: ev_charger, accessible. Clients must tolerate new values."
+      pattern: "^[a-z_]+$"
+
+    SpotSummary:
+      type: object
+      required: [id, label, level, zone, features]
+      properties:
+        id: { $ref: "#/components/schemas/SpotId" }
+        label: { type: string, minLength: 1, maxLength: 16, description: 'What the driver sees, e.g. "B-17".' }
+        level: { type: integer }
+        zone: { type: string, minLength: 1, maxLength: 8 }
+        features:
+          type: array
+          items: { $ref: "#/components/schemas/SpotFeature" }
+
+    Spot:
+      allOf:
+        - $ref: "#/components/schemas/SpotSummary"
+        - type: object
+          required: [rank, inService, held]
+          properties:
+            rank:
+              type: integer
+              description: Lower is better (closer to the entrance). Assignment picks the lowest free rank.
+            inService:
+              type: boolean
+              description: False after a driver reported the spot taken, until an operator restores it.
+            held:
+              type: boolean
+              description: True while an active assignment holds the spot.
+            heldBy: { $ref: "#/components/schemas/AssignmentId" }
+
+    SpotList:
+      type: object
+      required: [spots]
+      properties:
+        spots:
+          type: array
+          items: { $ref: "#/components/schemas/Spot" }
+
+    AssignmentStatus:
+      type: string
+      pattern: "^[A-Z_]+$"
+      description: >
+        The assignment's lifecycle state. Known values:
+        ASSIGNED (ticket printed, spot held);
+        PAYING (the driver started paying);
+        PAID (payment confirmed; the driver has until `exitBy` to leave);
+        EXITED (the car left; the spot is free; terminal);
+        REASSIGNED (the driver reported the spot taken; see `replacedBy`; terminal);
+        RELEASED_UNPAID (an attendant let the car out without payment; the
+        driver can still pay, which moves it to EXITED) - added in v1.1.
+        Clients MUST tolerate values not listed here.
+
+    Assignment:
+      type: object
+      required: [id, garageId, visitId, status, enteredAt, spot, needs, creditCents, reassignCount]
+      properties:
+        id: { $ref: "#/components/schemas/AssignmentId" }
+        garageId: { $ref: "#/components/schemas/GarageId" }
+        visitId:
+          $ref: "#/components/schemas/AssignmentId"
+          description: The first assignment of this visit; shared by every reassignment.
+        status: { $ref: "#/components/schemas/AssignmentStatus" }
+        enteredAt:
+          $ref: "#/components/schemas/Timestamp"
+          description: When the car entered. Kept across reassignments (the fee does not restart).
+        spot: { $ref: "#/components/schemas/SpotSummary" }
+        needs: { $ref: "#/components/schemas/Needs" }
+        creditCents:
+          $ref: "#/components/schemas/Cents"
+          description: Compensation credit earned by reassignments, deducted from the fee.
+        reassignCount:
+          type: integer
+          minimum: 0
+          description: How many times this visit was reassigned before this assignment.
+        replaces: { $ref: "#/components/schemas/AssignmentId" }
+        replacedBy: { $ref: "#/components/schemas/AssignmentId" }
+        checkedInAt:
+          $ref: "#/components/schemas/Timestamp"
+          description: When the driver confirmed parking (v1.1).
+        paidAt: { $ref: "#/components/schemas/Timestamp" }
+        exitBy:
+          $ref: "#/components/schemas/Timestamp"
+          description: The hold expiry after payment - the driver should leave by this time (paidAt + 15 minutes).
+        exitedAt: { $ref: "#/components/schemas/Timestamp" }
+        endedAt:
+          $ref: "#/components/schemas/Timestamp"
+          description: When the assignment stopped holding its spot.
+
+    AssignmentWithTicket:
+      allOf:
+        - $ref: "#/components/schemas/Assignment"
+        - type: object
+          required: [ticket]
+          properties:
+            ticket:
+              type: string
+              pattern: "^eyJ[A-Za-z0-9_-]*\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$"
+              description: >
+                The driver's credential for this visit (a signed JWT). Print it
+                as a QR code; the phone sends it as `Authorization: Bearer`.
+                Signed, not encrypted: it holds no secrets.
+
+    ExitResult:
+      allOf:
+        - $ref: "#/components/schemas/Assignment"
+        - type: object
+          required: [gate]
+          properties:
+            gate:
+              type: string
+              const: OPEN
+              description: The kiosk opens the gate.
+
+    AssignmentList:
+      type: object
+      required: [assignments]
+      properties:
+        assignments:
+          type: array
+          items: { $ref: "#/components/schemas/Assignment" }
+
+    Payment:
+      type: object
+      required: [id, assignmentId, status, amountCents, currency, durationMinutes, nextAction, createdAt]
+      properties:
+        id: { $ref: "#/components/schemas/PaymentId" }
+        assignmentId: { $ref: "#/components/schemas/AssignmentId" }
+        status:
+          type: string
+          pattern: "^[A-Z_]+$"
+          description: >
+            Known values: PENDING (checkout being prepared), OPEN (checkout
+            page ready), SUCCEEDED, PROVIDER_UNAVAILABLE (the provider could
+            not be reached; see the attendant, or pay again later), EXPIRED (the
+            checkout page expired; pay again). Clients MUST tolerate new values.
+        amountCents:
+          $ref: "#/components/schemas/Cents"
+          description: The fee, frozen when the payment started, after credits.
+        currency: { type: string, pattern: "^[a-z]{3}$" }
+        durationMinutes: { type: integer, minimum: 0 }
+        nextAction:
+          type: string
+          pattern: "^[A-Z_]+$"
+          description: >
+            What the driver's app should do now. Known values: WAIT (poll
+            again), OPEN_CHECKOUT (open checkoutUrl), SEE_ATTENDANT, PAY_AGAIN
+            (call startPayment again), NONE (paid). Clients MUST treat unknown
+            values as WAIT.
+        checkoutUrl: { type: string, format: uri }
+        createdAt: { $ref: "#/components/schemas/Timestamp" }
+        paidAt: { $ref: "#/components/schemas/Timestamp" }
+
+    Counts:
+      type: object
+      required: [free, held, outOfService, total, freeEvCharger, freeAccessible]
+      properties:
+        free: { type: integer, minimum: 0, description: In service and not held. }
+        held: { type: integer, minimum: 0, description: Held by an active assignment. }
+        parked:
+          type: integer
+          minimum: 0
+          description: The part of `held` whose driver checked in (v1.1).
+        outOfService: { type: integer, minimum: 0 }
+        total: { type: integer, minimum: 0 }
+        freeEvCharger: { type: integer, minimum: 0 }
+        freeAccessible: { type: integer, minimum: 0 }
+
+    Availability:
+      type: object
+      required: [garageId, asOf, totals, levels]
+      properties:
+        garageId: { $ref: "#/components/schemas/GarageId" }
+        asOf: { $ref: "#/components/schemas/Timestamp" }
+        totals: { $ref: "#/components/schemas/Counts" }
+        levels:
+          type: array
+          items:
+            type: object
+            required: [level, zones]
+            properties:
+              level: { type: integer }
+              zones:
+                type: array
+                items:
+                  allOf:
+                    - $ref: "#/components/schemas/Counts"
+                    - type: object
+                      required: [zone]
+                      properties:
+                        zone: { type: string }
+
+    Garage:
+      type: object
+      required: [id, name, currency, tariff, levels]
+      properties:
+        id: { $ref: "#/components/schemas/GarageId" }
+        name: { type: string, minLength: 1 }
+        currency: { type: string, pattern: "^[a-z]{3}$" }
+        tariff:
+          type: object
+          required: [ratePer15MinCents, dailyMaxCents, reassignCreditCents]
+          description: >
+            The one pricing rule: each started 15 minutes costs ratePer15MinCents,
+            capped at dailyMaxCents per started 24 hours, minus the visit's credit.
+          properties:
+            ratePer15MinCents: { $ref: "#/components/schemas/Cents" }
+            dailyMaxCents: { $ref: "#/components/schemas/Cents" }
+            reassignCreditCents: { $ref: "#/components/schemas/Cents" }
+        levels:
+          type: array
+          items:
+            type: object
+            required: [level, zones]
+            properties:
+              level: { type: integer }
+              zones:
+                type: array
+                items: { type: string }
+
+    StripeEvent:
+      type: object
+      description: A Stripe event (owned by Stripe; only the fields Dibs reads are listed).
+      required: [type, data]
+      properties:
+        id: { type: string }
+        type: { type: string }
+        data:
+          type: object
+          required: [object]
+          properties:
+            object: { type: object }
+
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+          pattern: "^[A-Z_]+$"
+          description: >
+            A stable, machine-readable error code from the catalog in this
+            document's description - never prose. Treat unknown codes as
+            non-retryable.
+        message:
+          type: string
+          description: Human-readable detail. May change at any time; never parse it.
+        requestId:
+          type: string
+          description: The correlation id, as in the X-Request-Id header.
