@@ -28,6 +28,10 @@ class ServiceSettings:
     spot_locking: str = PESSIMISTIC
     max_attempts: int = 5  # retries of a whole use case after a ConcurrencyConflict
     race_delay_seconds: float = 0.0  # demo: widen the read-decide-write window
+    payment_give_up_seconds: int = 60  # then the driver is sent to the attendant
+    reconcile_after_seconds: int = 120  # ask the provider if no webhook came by then
+    success_url: str = "http://localhost:8080/driver.html?paid=1"
+    cancel_url: str = "http://localhost:8080/driver.html"
 
 
 def utc_now():

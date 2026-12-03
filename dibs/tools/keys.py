@@ -50,6 +50,10 @@ def generate(secrets_dir, idp_dir):
         (secrets_dir / "ticket_public.pem").unlink(missing_ok=True)
         write_once(secrets_dir / "ticket_public.pem", public)
         created.append("ticket key pair")
+    if write_once(secrets_dir / "stripe_secret_key", ("sk_test_mock_" + secrets.token_hex(16)).encode()):
+        created.append("mock Stripe API key")
+    if write_once(secrets_dir / "stripe_webhook_secret", ("whsec_" + secrets.token_hex(24)).encode()):
+        created.append("webhook signing secret")
     if write_once(secrets_dir / "db_password", secrets.token_urlsafe(24).encode()):
         created.append("database password")
     return created

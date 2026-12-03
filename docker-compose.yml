@@ -2,6 +2,10 @@
 #
 #   http://localhost:8080        test front end
 #   http://localhost:8000        the Dibs API
+#   http://localhost:8090/_admin the mock payment provider's failure switches
+#
+# Secrets are generated on first start into named volumes (never in Git, never
+# in this file). STRIPE_* in a .env file switches from the mock to real Stripe test mode.
 
 name: dibs
 
@@ -16,6 +20,11 @@ x-dibs-env: &dibs-env
   JWT_AUDIENCE: https://api.dibs.example
   IDP_ISSUER: https://id.dibs.example
   TICKET_ISSUER: https://api.dibs.example/tickets
+  STRIPE_API_BASE: ${STRIPE_API_BASE:-http://mockstripe:8090}
+  STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
+  STRIPE_SECRET_KEY_FILE: /run/secrets/dibs/stripe_secret_key
+  STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
+  STRIPE_WEBHOOK_SECRET_FILE: /run/secrets/dibs/stripe_webhook_secret
 
 services:
   keys:
@@ -81,6 +90,45 @@ services:
       timeout: 4s
       retries: 10
 
+  # The only caller of the payment provider: reads the outbox, never blocks a request.
+  worker:
+    <<: *dibs-image
+    command: ["python", "-m", "dibs.worker"]
+    environment:
+      <<: *dibs-env
+      PAYMENT_SUCCESS_URL: http://localhost:8080/driver.html?paid=1
+      PAYMENT_CANCEL_URL: http://localhost:8080/driver.html
+      PAYMENT_GIVE_UP_SECONDS: ${PAYMENT_GIVE_UP_SECONDS:-60}
+      RECONCILE_AFTER_SECONDS: ${RECONCILE_AFTER_SECONDS:-30}
+    volumes:
+      - secrets:/run/secrets/dibs:ro
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, sys, time; sys.exit(time.time() - os.path.getmtime('/tmp/dibs-worker-heartbeat') > 30)"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+  # The foreign service, played by a Stripe-compatible mock that imports nothing from Dibs.
+  mockstripe:
+    <<: *dibs-image
+    command: ["python", "mockstripe/app.py"]
+    environment:
+      PORT: "8090"
+      PUBLIC_URL: http://localhost:8090
+      WEBHOOK_URL: http://api:8000/v1/webhooks/stripe
+      STRIPE_SECRET_KEY_FILE: /run/secrets/dibs/stripe_secret_key
+      STRIPE_WEBHOOK_SECRET_FILE: /run/secrets/dibs/stripe_webhook_secret
+    volumes:
+      - secrets:/run/secrets/dibs:ro
+    ports:
+      - "8090:8090"
+    depends_on:
+      keys: { condition: service_completed_successfully }
+    restart: unless-stopped
+
   demo:
     <<: *dibs-image
     command: ["python", "demo/app.py"]
@@ -108,6 +156,7 @@ services:
       <<: *dibs-env
       DIBS_API: http://api:8000
       DIBS_IDP: http://demo:8080
+      DIBS_PROVIDER: http://mockstripe:8090
     volumes:
       - secrets:/run/secrets/dibs:ro
 

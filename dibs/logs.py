@@ -2,9 +2,12 @@
 
 The id arrives as the request's X-Request-Id or is generated, goes back to the
 caller in the response, and is on every log line the request writes - so one
-grep finds everything a request did.
+grep finds everything a request did. It is also stored with every outbox task
+and restored by the worker, so one grep follows a payment from the driver's tap,
+through the worker, to the provider and back.
 """
 
+import contextlib
 import contextvars
 import json
 import logging
@@ -27,6 +30,16 @@ def set_correlation_id(value):
 
 def reset_correlation_id(token):
     _correlation_id.reset(token)
+
+
+@contextlib.contextmanager
+def correlation(value):
+    """Run a block under `value` as the correlation id (the worker, per task)."""
+    token = _correlation_id.set(value)
+    try:
+        yield
+    finally:
+        _correlation_id.reset(token)
 
 
 class JsonFormatter(logging.Formatter):

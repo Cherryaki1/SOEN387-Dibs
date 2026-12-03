@@ -46,7 +46,26 @@ def assignment_dto(assignment, spot):
         "reassignCount": assignment.reassign_count,
         "replaces": assignment.replaces,
         "replacedBy": assignment.replaced_by,
+        "paidAt": timestamp(assignment.paid_at),
+        "exitBy": timestamp(assignment.exit_by),
+        "exitedAt": timestamp(assignment.exited_at),
         "endedAt": timestamp(assignment.ended_at),
+    })
+
+
+def payment_dto(payment):
+    return _without_none({
+        "id": payment.id,
+        "assignmentId": payment.assignment_id,
+        "status": payment.status,
+        "amountCents": payment.amount_cents,
+        "currency": payment.currency,
+        "durationMinutes": payment.duration_minutes,
+        "nextAction": payment.next_action,
+        # Only an OPEN checkout's page is usable; an expired or failed one is not shown.
+        "checkoutUrl": payment.checkout_url if payment.status == "OPEN" else None,
+        "createdAt": timestamp(payment.created_at),
+        "paidAt": timestamp(payment.paid_at),
     })
 
 

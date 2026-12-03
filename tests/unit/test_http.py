@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 import jwt
 import pytest
 
+from dibs.integration.stripe import sign
 from dibs.tools import idp
 from dibs.tools.keys import keypair_pem
 
@@ -65,6 +66,17 @@ def test_ticket_holder_flow_over_http(client, token):
     res = client.post(f"/v1/assignments/{ticket['id']}/reassign", json={},
                       headers={**me, "Idempotency-Key": "key-http-04"})
     assert res.status_code == 201 and res.get_json()["replaces"] == ticket["id"]
+
+
+def test_pay_answers_202_at_once_and_a_second_tap_returns_the_same_payment(client, token):
+    ticket = create(client, token, "key-http-05").get_json()
+    me = auth(ticket["ticket"])
+    pay = client.post(f"/v1/assignments/{ticket['id']}/payment", headers=me)
+    assert pay.status_code == 202 and pay.get_json()["nextAction"] == "WAIT"
+    assert pay.headers["Location"] == f"/v1/assignments/{ticket['id']}/payment"
+    again = client.post(f"/v1/assignments/{ticket['id']}/payment", headers=me)
+    assert again.get_json()["id"] == pay.get_json()["id"]
+    assert client.get(f"/v1/assignments/{ticket['id']}/payment", headers=me).get_json()["status"] == "PENDING"
 
 
 # --- the error model ---------------------------------------------------------------------------------
@@ -200,6 +212,8 @@ def test_a_ticket_cannot_touch_another_visit(client, token):
     theirs = create(client, token, "key-http-23").get_json()
     me = auth(mine["ticket"])
     assert client.get(f"/v1/assignments/{theirs['id']}", headers=me).status_code == 404
+    assert client.post(f"/v1/assignments/{theirs['id']}/payment", headers=me).status_code == 404
+    assert client.get(f"/v1/assignments/{theirs['id']}/payment", headers=me).status_code == 404
     res = client.post(f"/v1/assignments/{theirs['id']}/reassign", json={},
                       headers={**me, "Idempotency-Key": "key-http-24"})
     assert res.status_code == 404
@@ -210,6 +224,42 @@ def test_a_ticket_cannot_act_as_a_kiosk(client, token):
     res = client.post(f"/v1/garages/{GARAGE}/assignments", json={},
                       headers={**auth(mine["ticket"]), "Idempotency-Key": "key-http-26"})
     assert res.status_code == 403
+
+
+# --- webhooks: authenticated by Stripe's signature, not by a token ------------------------------------------
+
+def _event(payment_id):
+    return json.dumps({"id": "evt_1", "type": "checkout.session.completed",
+                       "data": {"object": {"id": "cs_test_1", "payment_status": "paid",
+                                           "client_reference_id": payment_id}}}).encode()
+
+
+def test_forged_or_replayed_webhook_is_rejected(client):
+    body = _event("pay_whatever")
+    for header in (None, sign(body, "whsec_wrong_secret", int(time.time())),
+                   sign(body, "whsec_test_secret", int(time.time()) - 3600)):  # stale: a replay
+        res = client.post("/v1/webhooks/stripe", data=body,
+                          headers={"Stripe-Signature": header} if header else {})
+        assert res.status_code == 400 and res.get_json()["error"] == "SIGNATURE_INVALID"
+
+
+def test_signed_webhook_marks_the_ticket_paid_and_a_repeat_changes_nothing(client, token):
+    mine = create(client, token, "key-http-30").get_json()
+    me = auth(mine["ticket"])
+    payment = client.post(f"/v1/assignments/{mine['id']}/payment", headers=me).get_json()
+    body = _event(payment["id"])
+    for _ in range(2):  # Stripe may deliver the same event twice
+        res = client.post("/v1/webhooks/stripe", data=body,
+                          headers={"Stripe-Signature": sign(body, "whsec_test_secret", int(time.time()))})
+        assert res.status_code == 200
+    assert client.get(f"/v1/assignments/{mine['id']}", headers=me).get_json()["status"] == "PAID"
+
+
+def test_signed_webhook_for_an_unknown_payment_is_acknowledged(client):
+    body = _event("pay_nosuch0001")
+    res = client.post("/v1/webhooks/stripe", data=body,
+                      headers={"Stripe-Signature": sign(body, "whsec_test_secret", int(time.time()))})
+    assert res.status_code == 200  # nothing to do, and Stripe must not keep redelivering
 
 
 # --- the test front end's origin ---------------------------------------------------------------------------

@@ -34,6 +34,10 @@ def _int(name, default):
     return int(_get(name, str(default)))
 
 
+def _float(name, default):
+    return float(_get(name, str(default)))
+
+
 @dataclass(frozen=True)
 class Settings:
     database_url: str
@@ -52,12 +56,24 @@ class Settings:
     ticket_public_key: str = None
     ticket_ttl_hours: int = 168
 
+    # The payment provider (Stripe, or the Stripe-compatible mock).
+    stripe_api_base: str = "http://localhost:8090"
+    stripe_secret_key: str = None
+    stripe_webhook_secret: str = None
+    stripe_timeout_seconds: float = 5.0
+    payment_success_url: str = "http://localhost:8080/driver.html?paid=1"
+    payment_cancel_url: str = "http://localhost:8080/driver.html"
+    payment_give_up_seconds: int = 60  # then the driver is sent to the attendant
+    reconcile_after_seconds: int = 120  # ask the provider if no webhook came by then
+
     # Concurrency. "none" only exists to reproduce the race for the demo.
     spot_locking: str = "pessimistic"
     demo_race_delay_ms: int = 0
 
     cors_origins: tuple = ()
     contract_path: str = str(ROOT / "openapi" / "dibs-openapi.yaml")
+    worker_poll_seconds: float = 1.0
+    worker_heartbeat_file: str = "/tmp/dibs-worker-heartbeat"
 
     @classmethod
     def from_env(cls):
@@ -74,10 +90,20 @@ class Settings:
             ticket_private_key=_get("TICKET_PRIVATE_KEY"),
             ticket_public_key=_get("TICKET_PUBLIC_KEY"),
             ticket_ttl_hours=_int("TICKET_TTL_HOURS", 168),
+            stripe_api_base=_get("STRIPE_API_BASE", cls.stripe_api_base).rstrip("/"),
+            stripe_secret_key=_get("STRIPE_SECRET_KEY"),
+            stripe_webhook_secret=_get("STRIPE_WEBHOOK_SECRET"),
+            stripe_timeout_seconds=_float("STRIPE_TIMEOUT_SECONDS", 5.0),
+            payment_success_url=_get("PAYMENT_SUCCESS_URL", cls.payment_success_url),
+            payment_cancel_url=_get("PAYMENT_CANCEL_URL", cls.payment_cancel_url),
+            payment_give_up_seconds=_int("PAYMENT_GIVE_UP_SECONDS", 60),
+            reconcile_after_seconds=_int("RECONCILE_AFTER_SECONDS", 120),
             spot_locking=_get("SPOT_LOCKING", "pessimistic"),
             demo_race_delay_ms=_int("DEMO_RACE_DELAY_MS", 0),
             cors_origins=tuple(o.strip() for o in _get("CORS_ORIGINS", "").split(",") if o.strip()),
             contract_path=_get("CONTRACT_PATH", cls.contract_path),
+            worker_poll_seconds=_float("WORKER_POLL_SECONDS", 1.0),
+            worker_heartbeat_file=_get("WORKER_HEARTBEAT_FILE", cls.worker_heartbeat_file),
         )
 
     def require(self, *names):

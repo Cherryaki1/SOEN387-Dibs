@@ -7,6 +7,7 @@ place a code becomes a status - the service and domain layers never know what
 
 STATUS_BY_CODE = {
     "MALFORMED_REQUEST": 400,
+    "SIGNATURE_INVALID": 400,
     "UNAUTHENTICATED": 401,
     "FORBIDDEN": 403,
     "NOT_FOUND": 404,

@@ -6,10 +6,12 @@
 No business rule lives here. Swap Flask for gRPC and only this file changes.
 """
 
+import json
 import logging
 
 from flask import Blueprint, current_app, g, jsonify, request
 
+from ..integration.stripe import paid_payment_id, verify_signature
 from ..logs import current_correlation_id
 from ..service.support import idempotent_request
 from .auth import authenticated, require_scope
@@ -135,3 +137,51 @@ def reassign(assignment_id):
     outcome = _services().assignments.reassign(g.caller, assignment_id, idem)
     location = f"/v1/assignments/{outcome.value['id']}" if outcome.ok else None
     return respond(outcome, 201, location)
+
+
+# --- Payments ---------------------------------------------------------------------------------
+
+
+@bp.post("/assignments/<assignment_id>/payment")
+@authenticated
+@require_scope("ticket")
+def start_payment(assignment_id):
+    """Idempotent by meaning: one payment per ticket, so a repeated tap returns it.
+    202: the checkout is being prepared off the request path (poll GET .../payment).
+    200: nothing to charge (covered by credit), already paid."""
+    _contract().check_id("AssignmentId", assignment_id)
+    outcome = _services().payments.start(g.caller, assignment_id, current_correlation_id())
+    if not outcome.ok:
+        return respond(outcome)
+    done = outcome.value["status"] == "SUCCEEDED"
+    return respond(outcome, 200 if done else 202, f"/v1/assignments/{assignment_id}/payment")
+
+
+@bp.get("/assignments/<assignment_id>/payment")
+@authenticated
+@require_scope(*READ_ASSIGNMENT)
+def get_payment(assignment_id):
+    _contract().check_id("AssignmentId", assignment_id)
+    return respond(_services().payments.get(g.caller, assignment_id))
+
+
+@bp.post("/webhooks/stripe")
+def stripe_webhook():
+    """Authenticated by the signature, not by a JWT: Stripe holds no Dibs token."""
+    raw = request.get_data()
+    secret = _container().settings.stripe_webhook_secret
+    if not verify_signature(raw, request.headers.get("Stripe-Signature"), secret):
+        log.warning("webhook rejected: bad signature")
+        raise ApiError("SIGNATURE_INVALID", "The Stripe-Signature header is missing, stale or wrong.")
+    try:
+        event = json.loads(raw)
+    except ValueError:
+        raise ApiError("MALFORMED_REQUEST", "The body is not valid JSON.") from None
+    payment_id = paid_payment_id(event)
+    if payment_id:
+        outcome = _services().payments.confirm(payment_id)
+        if not outcome.ok and outcome.code != "NOT_FOUND":
+            return error_response(outcome.code, outcome.message)  # non-2xx: Stripe will redeliver
+        if not outcome.ok:
+            log.warning("webhook for an unknown payment", extra={"payment": payment_id})
+    return jsonify({"received": True})

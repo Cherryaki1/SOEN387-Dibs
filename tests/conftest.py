@@ -2,7 +2,7 @@
 runs on the in-memory double, the HTTP layer on Flask's test client."""
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -13,6 +13,7 @@ from dibs.domain.model import Garage, Spot, Tariff
 from dibs.interface.app import create_app
 from dibs.interface.auth import JwtTicketIssuer, TokenVerifier
 from dibs.interface.contract import Contract
+from dibs.service.ports import CheckoutSession, CheckoutStatus, GatewayError, PaymentGateway
 from dibs.service.support import ServiceSettings
 from dibs.tools import idp
 from dibs.tools.keys import keypair_pem
@@ -32,6 +33,36 @@ class FakeClock:
 
     def __call__(self):
         return self.now
+
+    def advance(self, **delta):
+        self.now += timedelta(**delta)
+
+
+class FakeGateway(PaymentGateway):
+    """A payment provider we control: up, down, or rejecting."""
+
+    def __init__(self):
+        self.mode = "ok"
+        self.calls = []
+        self.sessions = {}  # idempotency key -> session, like Stripe's replay
+        self.paid = set()
+
+    def create_checkout(self, *, idempotency_key, payment_id, amount_cents, currency,
+                        description, success_url, cancel_url, correlation_id=None):
+        self.calls.append(idempotency_key)
+        if self.mode == "down":
+            raise GatewayError("payment provider unreachable", True)
+        if self.mode == "reject":
+            raise GatewayError("payment provider answered 400", False)
+        if idempotency_key not in self.sessions:
+            sid = f"cs_test_{len(self.sessions) + 1}"
+            self.sessions[idempotency_key] = CheckoutSession(sid, f"https://checkout.example/{sid}")
+        return self.sessions[idempotency_key]
+
+    def get_checkout(self, session_id, correlation_id=None):
+        if self.mode == "down":
+            raise GatewayError("payment provider unreachable", True)
+        return CheckoutStatus(session_id, session_id in self.paid, False)
 
 
 @dataclass
@@ -64,17 +95,27 @@ def seed_garage(db, garage_id):
 
 
 @pytest.fixture
-def db():
-    database = MemoryDatabase()
+def db(clock):
+    database = MemoryDatabase(clock)
     seed_garage(database, GARAGE)
     seed_garage(database, OTHER_GARAGE)
     return database
 
 
 @pytest.fixture
-def services(db, keys, clock):
+def gateway():
+    return FakeGateway()
+
+
+@pytest.fixture
+def svc_settings():
+    return ServiceSettings(payment_give_up_seconds=60, reconcile_after_seconds=120)
+
+
+@pytest.fixture
+def services(db, keys, clock, gateway, svc_settings):
     tickets = JwtTicketIssuer(keys.ticket_private, TICKET_ISSUER, AUDIENCE, 168, clock)
-    return build_services(db.unit_of_work, tickets, ServiceSettings(), clock)
+    return build_services(db.unit_of_work, tickets, gateway, svc_settings, clock)
 
 
 @pytest.fixture
@@ -84,12 +125,13 @@ def verifier(keys):
 
 @pytest.fixture
 def settings():
-    return Settings(database_url="memory://", cors_origins=("http://localhost:8080",))
+    return Settings(database_url="memory://", stripe_webhook_secret="whsec_test_secret",
+                    cors_origins=("http://localhost:8080",))
 
 
 @pytest.fixture
 def client(services, verifier, settings):
-    container = Container(settings, services, verifier, Contract(ROOT / "openapi" / "dibs-openapi-v1.0.yaml"))
+    container = Container(settings, services, verifier, Contract(ROOT / "openapi" / "dibs-openapi.yaml"))
     return create_app(container).test_client()
 
 

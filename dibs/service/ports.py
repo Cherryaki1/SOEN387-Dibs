@@ -98,5 +98,33 @@ class IdempotencyStore:
     def record(self, key, outcome_record): ...
 
 
+@dataclass(frozen=True)
+class CheckoutSession:
+    id: str
+    url: str
+
+
+@dataclass(frozen=True)
+class CheckoutStatus:
+    id: str
+    paid: bool
+    expired: bool
+
+
+class GatewayError(Exception):
+    def __init__(self, message, retryable):
+        super().__init__(message)
+        self.retryable = retryable
+
+
+class PaymentGateway:
+    """The foreign payment provider. Called only by the background worker,
+    never while a driver waits."""
+
+    def create_checkout(self, *, idempotency_key, payment_id, amount_cents, currency,
+                        description, success_url, cancel_url, correlation_id): ...  # -> CheckoutSession
+    def get_checkout(self, session_id, correlation_id=None): ...  # -> CheckoutStatus
+
+
 class TicketIssuer:
     def issue(self, assignment): ...  # -> the signed ticket

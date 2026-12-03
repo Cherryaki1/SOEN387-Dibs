@@ -115,6 +115,8 @@ def test_a_ticket_sees_only_its_own_assignment(services):
     assert services.assignments.get(me, theirs["id"]).code == "NOT_FOUND"
     request = idempotent_request(me, "key-steal1", "reassignAssignment", theirs["id"], "{}")
     assert services.assignments.reassign(me, theirs["id"], request).code == "NOT_FOUND"
+    assert services.payments.start(me, theirs["id"]).code == "NOT_FOUND"
+    assert services.payments.get(me, theirs["id"]).code == "NOT_FOUND"
 
 
 def test_kiosk_of_another_garage_cannot_see_an_assignment(services):
@@ -148,6 +150,110 @@ def test_reassign_with_nowhere_to_go_keeps_the_original(services, db):
     outcome = services.assignments.reassign(me, first["id"], request)
     assert outcome.code == "NO_MATCHING_SPOT"
     assert services.assignments.get(me, first["id"]).value["status"] == "ASSIGNED"
+
+
+# --- paying (off the critical path) -----------------------------------------------------------------
+
+def test_pay_saves_payment_and_outbox_task_without_calling_the_provider(services, db, gateway, clock):
+    assignment = create(services, "key-pay001").value
+    clock.advance(minutes=135)
+    payment = services.payments.start(ticket_caller(assignment), assignment["id"]).value
+    assert payment["status"] == "PENDING" and payment["amountCents"] == 900 and payment["nextAction"] == "WAIT"
+    assert gateway.calls == [], "the driver never waits on the provider"
+    assert [t["status"] for t in db.state.outbox.values()] == ["PENDING"]
+
+
+def test_worker_opens_checkout_then_webhook_marks_paid(services, gateway):
+    assignment = create(services, "key-pay002").value
+    me = ticket_caller(assignment)
+    payment = services.payments.start(me, assignment["id"]).value
+    assert services.payments.run_due_tasks() == 1
+    opened = services.payments.get(me, assignment["id"]).value
+    assert opened["nextAction"] == "OPEN_CHECKOUT" and opened["checkoutUrl"].startswith("https://")
+    services.payments.confirm(payment["id"])
+    services.payments.confirm(payment["id"])  # a duplicate webhook changes nothing
+    view = services.assignments.get(me, assignment["id"]).value
+    assert view["status"] == "PAID" and "exitBy" in view and "paidAt" in view
+
+
+def test_ten_simultaneous_pays_make_one_payment(services, db):
+    assignment = create(services, "key-pay003").value
+    me = ticket_caller(assignment)
+    results, barrier = [], threading.Barrier(10)
+
+    def tap():
+        barrier.wait()
+        results.append(services.payments.start(me, assignment["id"]))
+
+    threads = [threading.Thread(target=tap) for _ in range(10)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert all(r.ok for r in results)
+    assert len({r.value["id"] for r in results}) == 1
+    assert len(db.state.payments) == 1 and len(db.state.outbox) == 1
+
+
+def test_provider_retries_reuse_the_same_idempotency_key(services, gateway, clock):
+    assignment = create(services, "key-same01").value
+    services.payments.start(ticket_caller(assignment), assignment["id"])
+    gateway.mode = "down"
+    services.payments.run_due_tasks()
+    clock.advance(seconds=20)
+    services.payments.run_due_tasks()
+    assert len(gateway.calls) == 2 and len(set(gateway.calls)) == 1
+
+
+def test_provider_down_gives_up_then_the_same_ticket_pays_later(services, gateway, clock):
+    assignment = create(services, "key-down01").value
+    me = ticket_caller(assignment)
+    services.payments.start(me, assignment["id"])
+    gateway.mode = "down"
+    services.payments.run_due_tasks()
+    assert services.payments.get(me, assignment["id"]).value["status"] == "PENDING"  # will retry
+    clock.advance(seconds=61)
+    services.payments.run_due_tasks()
+    view = services.payments.get(me, assignment["id"]).value
+    assert (view["status"], view["nextAction"]) == ("PROVIDER_UNAVAILABLE", "SEE_ATTENDANT")
+
+    # compensation: the provider is back; tapping Pay again starts a fresh checkout attempt
+    gateway.mode = "ok"
+    again = services.payments.start(me, assignment["id"]).value
+    assert again["id"] == view["id"] and again["status"] == "PENDING"
+    services.payments.run_due_tasks()
+    assert len(set(gateway.calls)) == 2, "a new attempt gets a new provider key"
+    services.payments.confirm(again["id"])
+    assert services.assignments.get(me, assignment["id"]).value["status"] == "PAID"
+
+
+def test_a_rejected_request_is_not_retried(services, gateway):
+    assignment = create(services, "key-rej001").value
+    me = ticket_caller(assignment)
+    services.payments.start(me, assignment["id"])
+    gateway.mode = "reject"  # a 4xx: our request is wrong, retrying cannot help
+    services.payments.run_due_tasks()
+    assert services.payments.get(me, assignment["id"]).value["status"] == "PROVIDER_UNAVAILABLE"
+    assert services.payments.run_due_tasks() == 0 and len(gateway.calls) == 1
+
+
+def test_lost_webhook_is_recovered_by_asking_the_provider(services, gateway, clock):
+    assignment = create(services, "key-lost01").value
+    me = ticket_caller(assignment)
+    services.payments.start(me, assignment["id"])
+    services.payments.run_due_tasks()
+    gateway.paid.update(s.id for s in gateway.sessions.values())  # paid, but no webhook arrives
+    clock.advance(seconds=121)
+    services.payments.reconcile()
+    assert services.assignments.get(me, assignment["id"]).value["status"] == "PAID"
+
+
+def test_a_paying_ticket_can_no_longer_be_reassigned(services):
+    assignment = create(services, "key-payre1").value
+    me = ticket_caller(assignment)
+    services.payments.start(me, assignment["id"])
+    request = idempotent_request(me, "key-payre2", "reassignAssignment", assignment["id"], "{}")
+    assert services.assignments.reassign(me, assignment["id"], request).code == "INVALID_STATE"
 
 
 # --- availability ---------------------------------------------------------------------------------

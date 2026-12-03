@@ -11,6 +11,7 @@ RUN pip install -r requirements.txt
 
 COPY dibs ./dibs
 COPY openapi ./openapi
+COPY mockstripe ./mockstripe
 COPY demo ./demo
 
 RUN useradd --uid 10001 --create-home dibs \

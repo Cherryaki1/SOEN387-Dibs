@@ -6,9 +6,10 @@ once. It never calls the provider. The worker later picks the task up, calls the
 provider outside any transaction (a slow provider can never hold a lock), and
 records the result in a second, short transaction.
 
-Safe to retry: the worker sends the payment's id as the provider's
+Safe to retry: the worker sends "{payment id}-{attempt}" as the provider's
 Idempotency-Key, so a repeated call after a lost reply returns the same
-checkout instead of creating a second one.
+checkout instead of creating a second one. Only a fresh attempt (after the
+checkout expired or we gave up) gets a new key.
 
 When it ultimately fails: after ~60 s of retries with jittered exponential
 backoff, the payment becomes PROVIDER_UNAVAILABLE and the driver's page says
