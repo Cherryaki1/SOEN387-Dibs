@@ -75,16 +75,24 @@ def reset_garage(engine, garage_id):
     with engine.begin() as conn:
         params = {"g": garage_id}
         conn.execute(text("UPDATE spots SET held_by = NULL, in_service = true WHERE garage_id = :g"), params)
+        conn.execute(text(
+            "DELETE FROM outbox_tasks WHERE payment_id IN (SELECT p.id FROM payments p "
+            "JOIN assignments a ON a.id = p.assignment_id WHERE a.garage_id = :g)"), params)
+        conn.execute(text(
+            "DELETE FROM payments WHERE assignment_id IN (SELECT id FROM assignments WHERE garage_id = :g)"),
+            params)
         conn.execute(text("UPDATE assignments SET replaces = NULL, replaced_by = NULL WHERE garage_id = :g"),
                      params)
         conn.execute(text("DELETE FROM assignments WHERE garage_id = :g"), params)
 
 
 def reset_all(engine):
-    """A clean slate: every spot free and in service, no assignments, and no stored
-    Idempotency-Key outcomes."""
+    """A clean slate: every spot free and in service, no assignments or payments, and
+    no stored Idempotency-Key outcomes."""
     with engine.begin() as conn:
         conn.execute(text("UPDATE spots SET held_by = NULL, in_service = true"))
+        conn.execute(text("DELETE FROM outbox_tasks"))  # they point at payments,
+        conn.execute(text("DELETE FROM payments"))  # which point at assignments
         conn.execute(text("UPDATE assignments SET replaces = NULL, replaced_by = NULL"))
         conn.execute(text("DELETE FROM assignments"))
         conn.execute(text("DELETE FROM idempotency_keys"))

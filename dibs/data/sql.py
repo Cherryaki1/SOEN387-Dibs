@@ -7,8 +7,9 @@ and rolls back if an exception escapes.
 
 Every concurrency tool that Dibs uses appears here, and only here:
   * pessimistic lock    SpotRepository.get(lock=True)  -> SELECT ... FOR UPDATE
-  * optimistic version  AssignmentRepository.save
-                        -> UPDATE ... WHERE id = :id AND version = :v
+  * optimistic version  AssignmentRepository.save / PaymentRepository.save
+                        -> UPDATE ... WHERE id = :id AND version = :v (0 rows = stale)
+  * conditional UPDATE  Outbox.claim -> only one worker wins a task
   * ON CONFLICT         IdempotencyStore.claim -> exactly one twin owns a key
 """
 
@@ -17,9 +18,10 @@ import json
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError, OperationalError
 
-from ..domain.model import Assignment, Garage, Needs, Spot, Tariff
+from ..domain.model import Assignment, Garage, Needs, Payment, Spot, Tariff
 from ..service.ports import (
     ConcurrencyConflict,
+    OutboxTask,
     StorageUnavailable,
     StoredAttempt,
     UnitOfWork,
@@ -48,6 +50,8 @@ class SqlUnitOfWork(UnitOfWork):
         self.garages = SqlGarageRepository(conn)
         self.spots = SqlSpotRepository(conn)
         self.assignments = SqlAssignmentRepository(conn)
+        self.payments = SqlPaymentRepository(conn)
+        self.outbox = SqlOutbox(conn)
         self.idempotency = SqlIdempotencyStore(conn)
         return self
 
@@ -126,7 +130,8 @@ class SqlSpotRepository:
 
 ASSIGNMENT_COLUMNS = (
     "id, garage_id, spot_id, visit_id, status, needs_accessible, needs_ev_charger, entered_at, "
-    "credit_cents, reassign_count, replaces, replaced_by, ended_at, version")
+    "credit_cents, reassign_count, replaces, replaced_by, payment_id, paid_at, exited_at, "
+    "ended_at, version")
 
 
 def _assignment(row):
@@ -135,7 +140,8 @@ def _assignment(row):
         needs=Needs(row["needs_accessible"], row["needs_ev_charger"]), status=row["status"],
         entered_at=row["entered_at"], credit_cents=row["credit_cents"],
         reassign_count=row["reassign_count"], replaces=row["replaces"],
-        replaced_by=row["replaced_by"], ended_at=row["ended_at"], version=row["version"])
+        replaced_by=row["replaced_by"], payment_id=row["payment_id"], paid_at=row["paid_at"],
+        exited_at=row["exited_at"], ended_at=row["ended_at"], version=row["version"])
 
 
 def _assignment_params(a):
@@ -144,7 +150,8 @@ def _assignment_params(a):
         "status": a.status, "needs_accessible": a.needs.accessible,
         "needs_ev_charger": a.needs.ev_charger, "entered_at": a.entered_at,
         "credit_cents": a.credit_cents, "reassign_count": a.reassign_count,
-        "replaces": a.replaces, "replaced_by": a.replaced_by, "ended_at": a.ended_at,
+        "replaces": a.replaces, "replaced_by": a.replaced_by, "payment_id": a.payment_id,
+        "paid_at": a.paid_at, "exited_at": a.exited_at, "ended_at": a.ended_at,
         # The safety-net column mirrors the domain's rule for "holds its spot".
         "active_spot_id": a.spot_id if a.holds_spot else None,
         "version": a.version,
@@ -164,21 +171,112 @@ class SqlAssignmentRepository:
         self.conn.execute(text(
             "INSERT INTO assignments (id, garage_id, spot_id, visit_id, status, needs_accessible, "
             "needs_ev_charger, entered_at, credit_cents, reassign_count, replaces, replaced_by, "
-            "ended_at, active_spot_id, version) "
+            "payment_id, paid_at, exited_at, ended_at, active_spot_id, version) "
             "VALUES (:id, :garage_id, :spot_id, :visit_id, :status, :needs_accessible, "
             ":needs_ev_charger, :entered_at, :credit_cents, :reassign_count, :replaces, :replaced_by, "
-            ":ended_at, :active_spot_id, :version)"),
+            ":payment_id, :paid_at, :exited_at, :ended_at, :active_spot_id, :version)"),
             _assignment_params(a))
 
     def save(self, a):
         """Optimistic: write only if nobody changed the row since we read it."""
         result = self.conn.execute(text(
             "UPDATE assignments SET status = :status, replaced_by = :replaced_by, "
+            "payment_id = :payment_id, paid_at = :paid_at, exited_at = :exited_at, "
             "ended_at = :ended_at, active_spot_id = :active_spot_id, version = version + 1 "
             "WHERE id = :id AND version = :version"), _assignment_params(a))
         if result.rowcount != 1:
             raise ConcurrencyConflict(f"assignment {a.id} changed since it was read")
         a.version += 1
+
+
+PAYMENT_COLUMNS = (
+    "id, assignment_id, amount_cents, currency, duration_minutes, status, created_at, updated_at, "
+    "checkout_attempt, checkout_session_id, checkout_url, paid_at, last_checked_at, version")
+
+
+def _payment(row):
+    return Payment(**{k: row[k] for k in PAYMENT_COLUMNS.replace(" ", "").split(",")})
+
+
+class SqlPaymentRepository:
+    def __init__(self, conn):
+        self.conn = conn
+
+    def get(self, payment_id):
+        row = self.conn.execute(text(f"SELECT {PAYMENT_COLUMNS} FROM payments WHERE id = :id"),
+                                {"id": payment_id}).mappings().first()
+        return _payment(row) if row else None
+
+    def add(self, p):
+        # payments.assignment_id is UNIQUE: a second payment for one ticket is a
+        # unique violation, which the unit of work turns into ConcurrencyConflict.
+        self.conn.execute(text(
+            f"INSERT INTO payments ({PAYMENT_COLUMNS}) VALUES (:id, :assignment_id, :amount_cents, "
+            ":currency, :duration_minutes, :status, :created_at, :updated_at, :checkout_attempt, "
+            ":checkout_session_id, :checkout_url, :paid_at, :last_checked_at, :version)"), vars(p))
+
+    def save(self, p):
+        """Optimistic, like assignments: write only if nobody changed the row since we read it."""
+        result = self.conn.execute(text(
+            "UPDATE payments SET status = :status, updated_at = :updated_at, "
+            "checkout_attempt = :checkout_attempt, checkout_session_id = :checkout_session_id, "
+            "checkout_url = :checkout_url, paid_at = :paid_at, last_checked_at = :last_checked_at, "
+            "version = version + 1 WHERE id = :id AND version = :version"), vars(p))
+        if result.rowcount != 1:
+            raise ConcurrencyConflict(f"payment {p.id} changed since it was read")
+        p.version += 1
+
+    def needing_reconcile(self, opened_before, checked_before, limit):
+        """Checkouts opened a while ago with no confirmation yet: ask the provider."""
+        rows = self.conn.execute(text(
+            f"SELECT {PAYMENT_COLUMNS} FROM payments WHERE status = 'OPEN' AND updated_at < :opened "
+            "AND (last_checked_at IS NULL OR last_checked_at < :checked) ORDER BY updated_at LIMIT :limit"),
+            {"opened": opened_before, "checked": checked_before, "limit": limit}).mappings()
+        return [_payment(r) for r in rows]
+
+
+class SqlOutbox:
+    def __init__(self, conn):
+        self.conn = conn
+
+    def add(self, kind, payment_id, correlation_id):
+        self.conn.execute(text(
+            "INSERT INTO outbox_tasks (kind, payment_id, correlation_id) VALUES (:k, :p, :c)"),
+            {"k": kind, "p": payment_id, "c": correlation_id})
+
+    def due(self, now, limit):
+        rows = self.conn.execute(text(
+            "SELECT id, kind, payment_id, attempts, created_at, correlation_id FROM outbox_tasks "
+            "WHERE status = 'PENDING' AND next_attempt_at <= :now "
+            "AND (locked_until IS NULL OR locked_until < :now) ORDER BY id LIMIT :limit"),
+            {"now": now, "limit": limit}).mappings()
+        return [OutboxTask(**r) for r in rows]
+
+    def claim(self, task_id, now, lease_seconds):
+        """Conditional UPDATE: the check (is it still unclaimed?) and the write are one
+        atomic statement, so two workers can never both win the same task."""
+        result = self.conn.execute(text(
+            "UPDATE outbox_tasks SET locked_until = :now + make_interval(secs => :lease), "
+            "attempts = attempts + 1, updated_at = :now "
+            "WHERE id = :id AND status = 'PENDING' AND (locked_until IS NULL OR locked_until < :now)"),
+            {"id": task_id, "now": now, "lease": lease_seconds})
+        return result.rowcount == 1
+
+    def complete(self, task_id, now):
+        self.conn.execute(text(
+            "UPDATE outbox_tasks SET status = 'DONE', locked_until = NULL, updated_at = :now "
+            "WHERE id = :id"), {"id": task_id, "now": now})
+
+    def reschedule(self, task_id, next_attempt_at, error, now):
+        self.conn.execute(text(
+            "UPDATE outbox_tasks SET next_attempt_at = :next, last_error = :err, locked_until = NULL, "
+            "updated_at = :now WHERE id = :id"),
+            {"id": task_id, "next": next_attempt_at, "err": error[:500], "now": now})
+
+    def fail(self, task_id, error, now):
+        self.conn.execute(text(
+            "UPDATE outbox_tasks SET status = 'FAILED', last_error = :err, locked_until = NULL, "
+            "updated_at = :now WHERE id = :id"), {"id": task_id, "err": error[:500], "now": now})
 
 
 class SqlIdempotencyStore:

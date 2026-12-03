@@ -6,6 +6,7 @@ them for PostgreSQL and in memory.
 """
 
 from dataclasses import dataclass
+from datetime import datetime
 
 
 class ConcurrencyConflict(Exception):
@@ -28,6 +29,8 @@ class UnitOfWork:
     garages: "GarageRepository"
     spots: "SpotRepository"
     assignments: "AssignmentRepository"
+    payments: "PaymentRepository"
+    outbox: "Outbox"
     idempotency: "IdempotencyStore"
 
     def __enter__(self): ...
@@ -49,6 +52,35 @@ class AssignmentRepository:
     def get(self, assignment_id): ...  # -> Assignment or None
     def add(self, assignment): ...
     def save(self, assignment): ...  # version-checked; raises ConcurrencyConflict if stale
+
+
+class PaymentRepository:
+    def get(self, payment_id): ...
+    def add(self, payment): ...  # raises ConcurrencyConflict if the ticket already has one
+    def save(self, payment): ...  # version-checked; raises ConcurrencyConflict if stale
+    def needing_reconcile(self, opened_before, checked_before, limit): ...
+
+
+@dataclass(frozen=True)
+class OutboxTask:
+    id: int
+    kind: str
+    payment_id: str
+    attempts: int
+    created_at: datetime
+    correlation_id: str = None
+
+
+class Outbox:
+    """Tasks for the background worker, written in the same transaction as the
+    state change that needs them (the transactional outbox)."""
+
+    def add(self, kind, payment_id, correlation_id): ...
+    def due(self, now, limit): ...  # -> [OutboxTask]
+    def claim(self, task_id, now, lease_seconds): ...  # -> bool (conditional UPDATE)
+    def complete(self, task_id, now): ...
+    def reschedule(self, task_id, next_attempt_at, error, now): ...
+    def fail(self, task_id, error, now): ...
 
 
 @dataclass(frozen=True)
