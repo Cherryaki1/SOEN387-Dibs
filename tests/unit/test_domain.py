@@ -8,12 +8,13 @@ import pytest
 
 from dibs.domain import errors
 from dibs.domain.model import (
-    ASSIGNED, REASSIGNED,
-    Assignment, Needs, Spot, candidates_for, count_availability, no_spot_error,
+    ASSIGNED, EXITED, PAID, PAYING, REASSIGNED, RELEASED_UNPAID,
+    Assignment, Needs, Spot, Tariff, candidates_for, count_availability, no_spot_error,
 )
 
 T0 = datetime(2026, 10, 14, 11, 5, tzinfo=timezone.utc)
 REGULAR, EV, ACCESSIBLE = Needs(), Needs(ev_charger=True), Needs(accessible=True)
+TARIFF = Tariff(rate_per_15min_cents=100, daily_max_cents=2500)
 
 
 def spot(label="B-17", rank=1, ev=False, accessible=False, **kw):
@@ -133,6 +134,103 @@ def test_reassign_is_refused_once_replaced_and_past_the_limit():
     c.reassign_count = 3
     with pytest.raises(errors.ReassignLimitReached):
         c.ensure_can_reassign()
+
+
+def test_reassign_is_refused_after_paying():
+    a = new_assignment()
+    a.start_payment("pay_000001", TARIFF, "cad", T0 + timedelta(hours=1))
+    with pytest.raises(errors.InvalidState):
+        a.ensure_can_reassign()
+
+
+@pytest.mark.parametrize("minutes,credit,expected", [
+    (1, 0, 100),         # every started quarter-hour counts; at least one
+    (135, 0, 900),       # 2h15 = 9 quarters
+    (136, 0, 1000),      # 2h16 starts a 10th
+    (24 * 60, 0, 2500),  # capped per day
+    (24 * 60 + 1, 0, 2600),
+    (135, 200, 700),     # reassignment credit is deducted
+    (10, 500, 0),        # but never below zero
+])
+def test_tariff(minutes, credit, expected):
+    assert TARIFF.fee_cents(T0, T0 + timedelta(minutes=minutes), credit) == expected
+
+
+def test_payment_freezes_the_fee_and_there_is_only_one():
+    a = new_assignment()
+    p = a.start_payment("pay_000001", TARIFF, "cad", T0 + timedelta(minutes=135))
+    assert (a.status, a.payment_id, p.amount_cents, p.status) == (PAYING, p.id, 900, "PENDING")
+    with pytest.raises(errors.InvalidState):
+        a.start_payment("pay_000002", TARIFF, "cad", T0 + timedelta(minutes=140))
+
+
+def test_a_fee_covered_by_credit_is_paid_at_once():
+    a = new_assignment()
+    a.credit_cents = 10_000
+    p = a.start_payment("pay_000001", TARIFF, "cad", T0 + timedelta(minutes=30))
+    assert p.status == "SUCCEEDED" and a.status == PAID
+
+
+def test_exit_needs_payment_then_opens_once():
+    s = spot()
+    a = new_assignment(s)
+    with pytest.raises(errors.NotPaid):
+        a.exit(s, T0)
+    a.start_payment("pay_000001", TARIFF, "cad", T0 + timedelta(hours=1))
+    with pytest.raises(errors.NotPaid):
+        a.exit(s, T0)
+    a.payment_succeeded(T0 + timedelta(hours=1))
+    assert a.exit_by == T0 + timedelta(hours=1, minutes=15)
+    assert a.exit(s, T0 + timedelta(hours=1, minutes=2)) is True
+    assert a.status == EXITED and s.is_free and not a.holds_spot
+
+
+def test_exit_retry_gets_the_same_answer_but_an_old_ticket_is_refused():
+    s = spot()
+    a = new_assignment(s)
+    a.start_payment("pay_000001", TARIFF, "cad", T0)
+    a.payment_succeeded(T0)
+    a.exit(s, T0)
+    assert a.exit(s, T0 + timedelta(seconds=30)) is False  # the kiosk's retry
+    with pytest.raises(errors.TicketAlreadyUsed):
+        a.exit(s, T0 + timedelta(minutes=5))  # someone else, later, with the same ticket
+
+
+def test_attendant_release_then_pay_later():
+    s = spot()
+    a = new_assignment(s)
+    a.start_payment("pay_000001", TARIFF, "cad", T0)
+    assert a.release_by_attendant(s, T0) is True
+    assert a.status == RELEASED_UNPAID and s.is_free
+    assert a.release_by_attendant(s, T0) is False
+    assert a.payment_succeeded(T0 + timedelta(days=1)) is True
+    assert a.status == EXITED
+
+
+def test_released_unpaid_ticket_can_still_start_paying():
+    s = spot()
+    a = new_assignment(s)
+    a.release_by_attendant(s, T0)
+    p = a.start_payment("pay_000001", TARIFF, "cad", T0 + timedelta(hours=2))
+    assert a.status == RELEASED_UNPAID and p.status == "PENDING"
+
+
+def test_payment_retry_after_giving_up_uses_a_new_provider_key():
+    a = new_assignment()
+    p = a.start_payment("pay_000001", TARIFF, "cad", T0)
+    first_key = p.provider_idempotency_key
+    assert p.provider_unavailable(T0) and p.next_action == "SEE_ATTENDANT"
+    assert p.retry(T0) and p.status == "PENDING" and p.provider_idempotency_key != first_key
+    assert p.succeed(T0) and not p.succeed(T0)
+
+
+def test_restore_puts_a_spot_back_in_service():
+    s = spot()
+    s.take_out_of_service(None)
+    assert not s.is_free
+    s.restore()
+    s.restore()  # idempotent
+    assert s.is_free
 
 
 def test_availability_counts():

@@ -42,3 +42,15 @@ class ReassignLimitReached(DomainError):
     """This visit has already been reassigned the maximum number of times."""
 
     code = "REASSIGN_LIMIT_REACHED"
+
+
+class NotPaid(DomainError):
+    """The ticket was scanned at the exit before payment."""
+
+    code = "NOT_PAID"
+
+
+class TicketAlreadyUsed(DomainError):
+    """This ticket already opened the exit gate."""
+
+    code = "TICKET_ALREADY_USED"
