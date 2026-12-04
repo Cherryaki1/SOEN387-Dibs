@@ -3,48 +3,77 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Dibs driver phone</title>
+  <title>Dibs · Driver app</title>
   <link rel="stylesheet" href="/style.css">
   <script src="/config.js"></script>
   <script src="/app.js"></script>
 </head>
-<body>
-<header>
-  <strong>Dibs</strong>
-  <nav>
-    <a href="/">Home</a>
-    <a href="/entry.html">Entry kiosk</a>
-    <a href="/driver.html" aria-current="page">Driver phone</a>
-    <a href="/exit.html">Exit kiosk</a>
-    <a href="/operator.html">Operator</a>
-  </nav>
-</header>
-<main>
-  <div class="panel">
-    <h1>Driver phone</h1>
-    <p class="hint">The phone sends the ticket as its Bearer token. No account, no password.</p>
-    <label>Ticket <select id="which"></select></label>
-    <button id="refresh">Refresh</button>
-    <button id="forget" title="Tickets are kept in this browser; a database reset does not remove them">Forget all tickets</button>
-    <details><summary>The ticket this phone sends (a signed JWT:)</summary>
-      <textarea id="ticket" spellcheck="false" aria-label="The ticket this phone sends"></textarea></details>
+<body class="device-page">
+<div class="device-bar">
+  <a class="brand" href="/"><span class="mark">D</span> Dibs <span class="sub">Driver app</span></a>
+  <nav class="devnav" id="devnav" aria-label="Devices"></nav>
+</div>
+
+<div class="phone-wrap">
+  <div class="phone">
+    <div class="screen">
+      <div class="statusbar"><span id="clock"></span><span>●●● ◔</span></div>
+      <div class="app-top">
+        <span class="brand"><span class="mark">D</span></span>
+        <select id="which" aria-label="Ticket"></select>
+        <button class="small ghost" id="refresh" aria-label="Refresh">↻</button>
+      </div>
+
+      <div class="app-scroll">
+        <div class="empty-phone" id="empty">
+          <div class="plate"><span class="label">P</span></div>
+          <p><strong>No ticket yet</strong></p>
+          <p class="small">Press the button at the <a href="/entry.html">entry kiosk</a>, then open your ticket here.</p>
+        </div>
+
+        <div id="view" hidden>
+          <div class="spot-card">
+            <div class="eyebrow">Your spot</div>
+            <div class="plate" id="spot"></div>
+            <div id="status"></div>
+            <dl class="kv" id="details"></dl>
+            <div id="result"></div>
+            <div class="actions">
+              <button class="primary block" id="pay">Pay</button>
+              <button class="block" id="checkin">I parked here</button>
+              <button class="block ghost" id="taken">My spot is taken</button>
+            </div>
+          </div>
+
+          <div class="pay-card" id="payment-panel" hidden>
+            <h3>Payment</h3>
+            <div id="payment"></div>
+          </div>
+        </div>
+      </div>
+      <div class="home-indicator"></div>
+    </div>
   </div>
 
-  <div class="panel" id="view" hidden>
-    <div class="big-spot" id="spot"></div>
-    <p>Status: <span class="status" id="status"></span></p>
-    <dl class="kv" id="details"></dl>
-    <div id="result"></div>
-    <button id="checkin">I parked here (check in)</button>
-    <button id="taken">My spot is taken</button>
-    <button class="primary" id="pay">Pay</button>
+  <div class="side-panel">
+    <details class="card service" open>
+      <summary>Service</summary>
+      <div class="rows">
+        <label>Ticket this phone sends (a signed JWT). Change one character, then ↻, to try a forged ticket.
+          <textarea id="ticket" spellcheck="false" aria-label="The ticket this phone sends"></textarea></label>
+        <div class="row">
+          <button class="small danger" id="forget"
+            title="Tickets are kept in this browser; a database reset does not remove them">Forget all tickets</button>
+        </div>
+      </div>
+    </details>
   </div>
-
-  <div class="panel" id="payment-panel" hidden>
-    <h2>Payment</h2>
-    <div id="payment"></div>
-  </div>
-</main>
+</div>
+<script>
+  renderDeviceNav("driver");
+  function tick() { el("clock").textContent = new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }); }
+  tick(); setInterval(tick, 15000);
+</script>
 <script>
   let current = null;            // the saved ticket {id, ticket, ...}
   let polling = null;            // the pending timer of the ONE payment-polling loop
@@ -59,6 +88,7 @@
     current = ticketById(el("which").value) || null;
     el("ticket").value = current ? current.ticket : "";
     if (current) localStorage.setItem("dibs.current", current.id);
+    el("empty").hidden = !!current;
   }
 
   // Whatever is in the box is sent, so a hand-edited (forged) ticket can be tried on any call.
@@ -96,8 +126,8 @@
     const res = await api("GET", `/v1/assignments/${current.id}`, { token: sentTicket() });
     el("view").hidden = false;
     if (!res.ok) {
-      el("spot").textContent = "";
-      el("status").textContent = "";
+      el("spot").innerHTML = "";
+      el("status").innerHTML = "";
       el("details").innerHTML = "";
       resetPaymentView();
       disableActions();
@@ -106,8 +136,8 @@
     }
     const a = res.data;
     el("result").innerHTML = "";
-    el("spot").textContent = `${a.spot.label}, Level ${a.spot.level}`;
-    el("status").textContent = a.status;
+    el("spot").innerHTML = plateHtml(a.spot.label, a.spot.level);
+    el("status").innerHTML = statusPill(a.status);
     el("details").innerHTML = `
       <dt>Assignment</dt><dd class="mono">${esc(a.id)}</dd>
       <dt>Entered</dt><dd>${esc(when(a.enteredAt))}</dd>
@@ -143,10 +173,10 @@
     const changed = lastPaymentStatus !== null && lastPaymentStatus !== p.status;
     lastPaymentStatus = p.status;
     el("payment-panel").hidden = false;
-    const lines = `<p>${money(p.amountCents)} for ${p.durationMinutes} min - payment <span class="mono">${esc(p.id)}</span>
-                   - status <strong>${esc(p.status)}</strong></p>`;
+    const lines = `<div class="amount">${money(p.amountCents)}</div>
+                   <p class="muted small">${p.durationMinutes} min parked · ${statusPill(p.status)}</p>`;
     if (p.nextAction === "OPEN_CHECKOUT") {
-      el("payment").innerHTML = lines + `<div class="msg ok">Checkout ready. <a href="${esc(p.checkoutUrl)}">Open the payment page</a></div>`;
+      el("payment").innerHTML = lines + `<div class="msg ok">Checkout ready. <a href="${esc(p.checkoutUrl)}">Open the payment page →</a></div>`;
     } else if (p.nextAction === "SEE_ATTENDANT") {
       el("payment").innerHTML = lines + `<div class="msg warn">The payment provider cannot be reached. <strong>Please see the attendant.</strong> You can still pay later with this ticket.</div>`;
     } else if (p.nextAction === "PAY_AGAIN") {

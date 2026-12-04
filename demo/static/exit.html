@@ -3,51 +3,84 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Dibs exit kiosk</title>
+  <title>Dibs · Exit gate</title>
   <link rel="stylesheet" href="/style.css">
   <script src="/config.js"></script>
   <script src="/app.js"></script>
 </head>
-<body>
-<header>
-  <strong>Dibs</strong>
-  <nav>
-    <a href="/">Home</a>
-    <a href="/entry.html">Entry kiosk</a>
-    <a href="/driver.html">Driver phone</a>
-    <a href="/exit.html" aria-current="page">Exit kiosk</a>
-    <a href="/operator.html">Operator</a>
-  </nav>
-</header>
-<main>
-  <div class="panel">
-    <h1>Exit kiosk</h1>
-    <p class="hint">Scans the ticket's QR code and calls <code>POST /v1/assignments/{id}/exit</code> with an
-      exit-kiosk token. The scanned ticket is verified like any other token: edit one character and it is refused.</p>
-    <p><label>Ticket to scan <select id="which"></select></label></p>
-    <textarea id="ticket" spellcheck="false"></textarea>
-    <p><button class="primary" id="scan">Scan at the exit</button></p>
+<body class="device-page">
+<div class="device-bar">
+  <a class="brand" href="/"><span class="mark">D</span> Dibs <span class="sub">Exit gate</span></a>
+  <nav class="devnav" id="devnav" aria-label="Devices"></nav>
+</div>
+
+<div class="kiosk">
+  <div class="stripes"></div>
+  <div class="kiosk-head">
+    <span class="brand"><span class="mark">D</span> Dibs</span>
+    <span class="where">Exit · gate 1</span>
+  </div>
+
+  <div class="kiosk-body">
+    <p class="lead">Scan your ticket</p>
+    <p class="sublead">Hold the code from your phone under the scanner.</p>
+
+    <div class="scanner">
+      <div class="beam"></div>
+      <label>Ticket shown at the scanner<br><select id="which" style="margin-top:6px;width:100%"></select></label>
+    </div>
+
+    <p style="margin-top:22px"><button class="primary block" id="scan">Scan</button></p>
+
+    <div class="gate" id="gate" hidden>
+      <div class="state" id="gate-state"></div>
+      <div class="detail" id="gate-detail"></div>
+    </div>
     <div id="result"></div>
   </div>
-</main>
+
+  <details class="service">
+    <summary>Service</summary>
+    <div class="rows">
+      <label>Scanned code (a signed JWT). Change one character to try a forged ticket.
+        <textarea id="ticket" spellcheck="false"></textarea></label>
+    </div>
+  </details>
+</div>
 <script>
+  renderDeviceNav("exit");
   ticketOptions("which");
   function fill() { const t = ticketById(el("which").value); el("ticket").value = t ? t.ticket : ""; }
   el("which").onchange = fill;
   fill();
 
+  function gate(open, state, detail) {
+    el("gate").hidden = false;
+    el("gate").className = "gate " + (open ? "open" : "closed");
+    el("gate-state").textContent = state;
+    el("gate-detail").innerHTML = detail;
+  }
+
   el("scan").onclick = async () => {
+    el("result").innerHTML = "";
     const ticket = el("ticket").value.trim();
     const id = assignmentIdOf(ticket);   // read without trusting: the service verifies it
     const claims = ticketClaims(ticket);
-    if (!id || !claims) { message("result", "err", "That is not a Dibs ticket."); return; }
-    const token = await getToken("exit-kiosk", claims.garage, "exit-1");
-    const res = await api("POST", `/v1/assignments/${id}/exit`, { token, body: { ticket } });
-    if (res.ok) {
-      message("result", "ok", `<span class="big-spot">Gate OPEN</span><br>Spot ${esc(res.data.spot.label)} is free for the next car.
-        Exited at ${esc(when(res.data.exitedAt))}.`);
-    } else {
-      message("result", "err", `<strong>Gate stays closed.</strong> ${errorHtml(res)}`);
+    if (!id || !claims) { gate(false, "Gate closed", "That is not a Dibs ticket."); return; }
+    el("scan").disabled = true;
+    try {
+      const token = await getToken("exit-kiosk", claims.garage, "exit-1");
+      const res = await api("POST", `/v1/assignments/${id}/exit`, { token, body: { ticket } });
+      if (res.ok) {
+        gate(true, "Gate open", `Thank you. Spot ${esc(res.data.spot.label)} is free for the next car.
+          <span class="mono">${esc(when(res.data.exitedAt))}</span>`);
+      } else {
+        gate(false, "Gate closed", errorHtml(res));
+      }
+    } catch (err) {
+      gate(false, "Gate closed", `The gate could not sign in: ${esc(err.message)}`);
+    } finally {
+      el("scan").disabled = false;
     }
   };
 </script>

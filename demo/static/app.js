@@ -110,8 +110,51 @@ function garageOptions(selectId) {
 function ticketOptions(selectId) {
   const tickets = savedTickets();
   el(selectId).innerHTML = tickets.length
-    ? tickets.map((t) => `<option value="${esc(t.id)}">${esc(t.label)} (level ${esc(t.level)}) - ${esc(t.id)}</option>`).join("")
-    : `<option value="">No tickets yet - get one at the entry kiosk</option>`;
+    ? tickets.map((t) => `<option value="${esc(t.id)}">${esc(t.label)} · Level ${esc(t.level)}</option>`).join("")
+    : `<option value="">No tickets yet</option>`;
+}
+
+// --- Presentation helpers shared by the control app and the devices --------------------------
+
+function statusPill(status) {
+  return `<span class="pill ${esc(status)}">${esc(String(status || "").replace(/_/g, " "))}</span>`;
+}
+
+function plateHtml(label, level) {
+  return `<span class="label">${esc(label)}</span><span class="level">Level ${esc(level)}</span>`;
+}
+
+// A decorative 9x9 code drawn from the assignment id, standing in for the printed QR code.
+// It carries nothing: the real credential is the signed ticket itself.
+function codeHtml(seed) {
+  let h = 2166136261;
+  for (const c of String(seed)) h = Math.imul(h ^ c.charCodeAt(0), 16777619) >>> 0;
+  const cells = [];
+  for (let r = 0; r < 9; r++) {
+    for (let c = 0; c < 9; c++) {
+      const finder = (r < 3 && c < 3) || (r < 3 && c > 5) || (r > 5 && c < 3);
+      let on;
+      if (finder) on = !(r % 6 === 1 && c % 6 === 1) || (r === 1 && c === 1);
+      else { h = Math.imul(h ^ (r * 9 + c), 2654435761) >>> 0; on = (h >>> 28) & 1; }
+      cells.push(`<i class="${on ? "" : "o"}"></i>`);
+    }
+  }
+  return `<div class="code" aria-hidden="true">${cells.join("")}</div>`;
 }
 
 function ticketById(id) { return savedTickets().find((t) => t.id === id); }
+
+// --- The device switcher: the same choices on every page ---------------------------------------
+
+const DEVICES = [
+  ["control", "/", "Control"],
+  ["entry", "/entry.html", "Entry kiosk"],
+  ["driver", "/driver.html", "Driver app"],
+  ["exit", "/exit.html", "Exit gate"],
+];
+
+function renderDeviceNav(active, target = "devnav") {
+  el(target).innerHTML = DEVICES.map(([key, href, name]) =>
+    `<a href="${href}"${key === active ? ' class="active" aria-current="page"' : ""}>${name}</a>`).join("") +
+    `<a href="${esc(CFG.provider)}/_admin" target="_blank" rel="noopener" title="The payment provider's controls">Payment ↗</a>`;
+}

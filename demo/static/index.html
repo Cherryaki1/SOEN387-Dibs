@@ -3,43 +3,174 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Dibs test front end</title>
+  <title>Dibs Control</title>
   <link rel="stylesheet" href="/style.css">
   <script src="/config.js"></script>
   <script src="/app.js"></script>
 </head>
 <body>
-<header>
-  <strong>Dibs</strong>
-  <nav>
-    <a href="/" aria-current="page">Home</a>
-    <a href="/entry.html">Entry kiosk</a>
-    <a href="/driver.html">Driver phone</a>
-    <a href="/exit.html">Exit kiosk</a>
-    <a href="/operator.html">Operator</a>
-  </nav>
-</header>
-<main>
-  <div class="panel">
-    <h1>Dibs: your exact spot, reserved at the gate</h1>
-    <p class="hint">A test front end that plays every client of the Dibs service. The service itself is
-      headless: these pages only call its published API, described by <code>openapi/dibs-openapi.yaml</code>.</p>
-  </div>
-  <div class="cards">
-    <div class="card"><a href="/entry.html">1. Entry kiosk</a><p>Press the button: Dibs assigns and holds the best
-      free spot that matches your needs, and prints a ticket.</p></div>
-    <div class="card"><a href="/driver.html">2. Driver phone</a><p>Your ticket: see your spot, report it taken,
-      check in, and pay.</p></div>
-    <div class="card"><a href="/exit.html">3. Exit kiosk</a><p>Scan the ticket: the gate opens once it is paid,
-      and the spot is released.</p></div>
-    <div class="card"><a href="/operator.html">4. Operator</a><p>Availability per level and zone, unpaid tickets,
-      flagged spots, and the attendant's release.</p></div>
-    <div class="card"><a id="provider" href="#">5. Payment provider</a><p>The mock Stripe's control panel: take it
-      down, slow it, or lose its webhooks.</p></div>
-  </div>
-</main>
+<div class="app">
+  <aside class="sidebar">
+    <a class="brand" href="/"><span class="mark">D</span> Dibs <span class="sub">Control</span></a>
+    <nav>
+      <a href="#overview" class="active">Overview</a>
+      <a href="#tickets">Tickets</a>
+      <a href="#spots">Spots</a>
+    </nav>
+    <div class="group">
+      <h3>Devices</h3>
+      <nav class="side-devnav" id="devnav" aria-label="Devices"></nav>
+    </div>
+    <div class="foot">Signed in as attendant-1<br>Operator token · own garage only</div>
+  </aside>
+
+  <main class="content">
+    <div class="topbar">
+      <div>
+        <h1 id="title">Garage</h1>
+        <p class="muted small" id="asof">&nbsp;</p>
+      </div>
+      <div class="tools">
+        <span class="live" id="live">Live</span>
+        <select id="garage" aria-label="Garage"></select>
+        <button id="refresh" class="ghost">Refresh</button>
+      </div>
+    </div>
+    <div id="result"></div>
+
+    <section class="section" id="overview">
+      <div class="stats" id="stats"></div>
+      <div class="card" style="margin-top:14px">
+        <div class="table-wrap"><table id="availability"></table></div>
+      </div>
+    </section>
+
+    <section class="section" id="tickets">
+      <header>
+        <h2>Tickets</h2>
+        <select id="status" aria-label="Filter by status">
+          <option value="">All statuses</option><option>ASSIGNED</option><option>PAYING</option><option>PAID</option>
+          <option value="RELEASED_UNPAID">Released unpaid</option><option>EXITED</option><option>REASSIGNED</option>
+        </select>
+      </header>
+      <div class="card"><div class="table-wrap"><table id="assignments"></table></div></div>
+    </section>
+
+    <section class="section" id="spots">
+      <header>
+        <h2>Spots out of service</h2>
+        <span class="muted small">Reported taken by drivers. Check them, then restore.</span>
+      </header>
+      <div class="card"><div class="table-wrap"><table id="spotlist"></table></div></div>
+    </section>
+
+  </main>
+</div>
 <script>
-  el("provider").href = CFG.provider + "/_admin";
+  renderDeviceNav("control");
+  garageOptions("garage");
+  const token = () => getToken("operator", el("garage").value, "attendant-1");
+  let busy = false;
+
+  function statsHtml(t) {
+    const stat = (value, name, accent) =>
+      `<div class="stat${accent ? " accent" : ""}"><div class="value">${value}</div><div class="name">${name}</div></div>`;
+    return stat(t.free, "Free spots", true) + stat(t.held, "Held") + stat(t.parked ?? 0, "Parked") +
+      stat(t.freeEvCharger, "Free EV chargers") + stat(t.freeAccessible, "Free accessible") +
+      stat(t.outOfService, "Out of service");
+  }
+
+  function occupancyRow(name, c) {
+    const pct = (n) => (c.total ? (100 * n) / c.total : 0);
+    const holding = c.held - (c.parked ?? 0);
+    return `<tr><td>${name}</td>
+      <td><div class="bar"><span class="parked" style="width:${pct(c.parked ?? 0)}%"></span>
+        <span class="held" style="width:${pct(holding)}%"></span>
+        <span class="out" style="width:${pct(c.outOfService)}%"></span></div></td>
+      <td class="num">${c.free}</td><td class="num">${c.held}</td><td class="num">${c.parked ?? "-"}</td>
+      <td class="num">${c.outOfService}</td><td class="num">${c.total}</td></tr>`;
+  }
+
+  async function refresh() {
+    if (busy) return;
+    busy = true;
+    try {
+      const g = el("garage").value, t = await token();
+      const status = el("status").value;
+      const [avail, list, spots] = await Promise.all([
+        api("GET", `/v1/garages/${g}/availability`, { token: t }),
+        api("GET", `/v1/garages/${g}/assignments?limit=30` + (status ? `&status=${status}` : ""), { token: t }),
+        api("GET", `/v1/garages/${g}/spots`, { token: t }),
+      ]);
+
+      // Each section is drawn only from its own successful answer; a failed one
+      // (429, 503, 403...) is reported instead of breaking the whole page.
+      if (avail.ok) {
+        el("title").textContent = g;
+        el("asof").textContent = `Updated ${when(avail.data.asOf)}`;
+        el("stats").innerHTML = statsHtml(avail.data.totals);
+        el("availability").innerHTML =
+          `<tr><th>Level / zone</th><th>Occupancy</th><th>Free</th><th>Held</th><th>Parked</th><th>Out</th><th>Total</th></tr>` +
+          avail.data.levels.flatMap((l) => l.zones.map((z) => occupancyRow(`Level ${l.level} · ${esc(z.zone)}`, z))).join("") +
+          occupancyRow("<strong>All</strong>", avail.data.totals);
+      }
+
+      if (list.ok) {
+        const rows = list.data.assignments;
+        el("assignments").innerHTML = rows.length
+          ? `<tr><th>Ticket</th><th>Spot</th><th>Status</th><th>Entered</th><th></th></tr>` +
+            rows.map((a) => `<tr><td class="mono">${esc(a.id)}</td>
+              <td><strong>${esc(a.spot.label)}</strong> <span class="muted">L${a.spot.level}</span></td>
+              <td>${statusPill(a.status)}</td><td class="muted">${esc(when(a.enteredAt))}</td>
+              <td style="text-align:right">${["ASSIGNED", "PAYING", "PAID"].includes(a.status)
+                ? `<button class="small" data-release="${esc(a.id)}">Let out</button>` : ""}</td></tr>`).join("")
+          : `<tr><td class="empty">No tickets${status ? " with this status" : ""}.</td></tr>`;
+      }
+
+      if (spots.ok) {
+        const flagged = spots.data.spots.filter((s) => !s.inService);
+        el("spotlist").innerHTML = flagged.length
+          ? `<tr><th>Spot</th><th>Level</th><th>Zone</th><th></th></tr>` + flagged.map((s) =>
+              `<tr><td><strong>${esc(s.label)}</strong></td><td>${s.level}</td><td>${esc(s.zone)}</td>
+               <td style="text-align:right"><button class="small" data-restore="${esc(s.id)}">Restore</button></td></tr>`).join("")
+          : `<tr><td class="empty">All spots are in service.</td></tr>`;
+      }
+
+      const failed = [avail, list, spots].find((r) => !r.ok);
+      if (failed) message("result", "err", errorHtml(failed));
+      else if (el("result").textContent.startsWith("Could not refresh")) el("result").innerHTML = "";
+      el("live").classList.toggle("off", !!failed);
+    } catch (err) {
+      message("result", "err", `Could not refresh: ${esc(err.message)}`);
+      el("live").classList.add("off");
+    } finally {
+      busy = false;
+    }
+  }
+
+  document.addEventListener("click", async (event) => {
+    const release = event.target.dataset.release, restore = event.target.dataset.restore;
+    if (!release && !restore) return;
+    const g = el("garage").value, t = await token();
+    const res = release
+      ? await api("POST", `/v1/assignments/${release}/attendant-release`, { token: t })
+      : await api("POST", `/v1/garages/${g}/spots/${restore}/restore`, { token: t });
+    res.ok ? message("result", "ok", release
+               ? `Gate opened for ${esc(release)}: ${esc(res.data.status.replace(/_/g, " ").toLowerCase())}.`
+               : `Spot ${esc(res.data.label)} is back in service.`)
+           : message("result", "err", errorHtml(res));
+    refresh();
+  });
+
+  document.querySelectorAll(".sidebar nav:not(.side-devnav) a").forEach((a) => a.addEventListener("click", () => {
+    document.querySelectorAll(".sidebar nav:not(.side-devnav) a").forEach((b) => b.classList.toggle("active", b === a));
+  }));
+
+  el("garage").onchange = refresh;
+  el("status").onchange = refresh;
+  el("refresh").onclick = refresh;
+  refresh();
+  setInterval(() => { if (!document.hidden) refresh(); }, 5000);
 </script>
 </body>
 </html>

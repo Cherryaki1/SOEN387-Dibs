@@ -187,7 +187,7 @@ form. If PostgreSQL still reports a deadlock or a unique violation, the data lay
 `ConcurrencyConflict` and the service retries the whole use case (up to 5 times, with jitter), or answers 503
 `CONCURRENCY_CONFLICT`.
 
-**Evidence** (`tests/concurrency/race.py`; numbers in the README):
+**Evidence** (`tests/concurrency/race.py`; full numbers under Test results below):
 
 - 200 cars, 50 spots: exactly 50 × 201 with 50 distinct spots, 150 × 409 `GARAGE_FULL`.
 - With the lock off (`SPOT_LOCKING=none`, 50 ms window): 191 collisions, each refused only by the UNIQUE safety
@@ -308,3 +308,41 @@ Each mechanism comes from the course notes in the project folder:
 | Transactions with `engine.begin()` and `text()`, `SELECT ... FOR UPDATE`, version-column optimistic locking, conditional UPDATE, CHECK/UNIQUE/FK constraints, `ON CONFLICT (key) DO NOTHING`, threading.Barrier race test | Ch. 7 (Listings 7.1-7.3; slides 19-25) |
 | RS256 JWTs with PyJWT, pinned algorithm, iss/aud/exp checks, scopes, 401 vs 403, ownership in the service layer; HMAC as the shared-secret contrast | Ch. 8 |
 | Outbox, retry, compensation, rate-limit headers (`Retry-After`, `X-RateLimit-*`) | named in Ch. 2 (Section 2.3.5) and Ch. 3 (Section 3.5); built here only from the tools above |
+
+## Test results
+
+Recorded on 2026-12-03 (Docker Desktop, macOS):
+
+| Run | Result |
+|---|---|
+| Unit tests | 123 passed |
+| Conformance v1.0 (frozen) against the v1.1 server | 12/12 passed |
+| Conformance v1.1 | 14/14 passed |
+| `race.py spots`, lock on | 50 × 201, 150 × 409 GARAGE_FULL, 50 distinct spots (2.75 s) |
+| `race.py spots`, lock off, 50 ms window | 9 × 201, 191 × 503 CONCURRENCY_CONFLICT (each a collision the safety net refused) |
+| `race.py chargers` | 3 × 201 (all chargers), 17 × 409 NO_MATCHING_SPOT |
+| `race.py payments` | 10 × 202, one payment id, one payment row |
+| `race.py double-click` | 1 assignment, 7 replays |
+| `failures.py` | provider down, lost webhook, declined card, rate limit (60 answered, 70 × 429): all pass |
+
+## Differences from the proposal
+
+| Proposal | Built | Why |
+|---|---|---|
+| FastAPI | Flask | The course notes build Encore in Flask, and warn that FastAPI's generated OpenAPI has no authority in contract-first work (Ch. 2, Section 2.8). |
+| Lock the best spot and *skip* a locked one | Lock the best spot; a request that loses waits a few ms for the winner's commit, re-checks, and moves to the next spot | Skipping locked rows (`SKIP LOCKED`) is not in the course material; the taught `SELECT ... FOR UPDATE` with a re-check gives the same correctness. |
+| "Database refuses two active tickets on one spot" | `assignments.active_spot_id UNIQUE`, set only while the assignment holds its spot | Same guarantee using only UNIQUE and CHECK constraints (Ch. 7, Table 7.1). |
+| Stripe Checkout | Stripe Checkout's REST API through a mock by default, real Stripe test mode via `.env` | The mock lets the demo take the provider down or lose webhooks on demand. |
+| Planned compatible change: driver accounts | v1.1 adds payments, exit, check-in (held vs parked counts) and operator operations | All additive; proven by the frozen v1.0 suite passing against v1.1. Driver accounts remain future work. |
+| Kiosk tap-to-pay terminal | Not built | No hardware in scope. |
+
+## Limitations and future work
+
+- The API runs on Flask's built-in threaded server with debug off. A production deployment would put it
+  behind a WSGI server (for example gunicorn) and a TLS-terminating proxy.
+- `demo/` hands kiosk and operator tokens to anyone. It stands in for the operator's identity provider and
+  must never be deployed.
+- Under a rush, requests queue briefly on the best-ranked free spot (about 14 ms each in the 200-car race).
+  `SKIP LOCKED` would let them spread across spots.
+- One worker process is assumed for simplicity, although task claiming is already safe for several.
+- Driver accounts with saved cards, refunds, and overstay charges are not implemented.
