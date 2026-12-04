@@ -58,25 +58,35 @@
       api("GET", `/v1/garages/${g}/assignments?limit=30` + (el("status").value ? `&status=${el("status").value}` : ""), { token: t }),
       api("GET", `/v1/garages/${g}/spots`, { token: t }),
     ]);
-    if (!avail.ok) { message("result", "err", errorHtml(avail)); return; }
-    const row = (name, c) => `<tr><td>${name}</td><td>${c.free}</td><td>${c.held}</td><td>${c.parked ?? "-"}</td>
-      <td>${c.outOfService}</td><td>${c.freeEvCharger}</td><td>${c.freeAccessible}</td><td>${c.total}</td></tr>`;
-    el("availability").innerHTML = `<tr><th>Level / zone</th><th>Free</th><th>Held</th><th>Parked</th><th>Out of service</th>
-      <th>Free EV</th><th>Free accessible</th><th>Total</th></tr>` +
-      avail.data.levels.flatMap((l) => l.zones.map((z) => row(`Level ${l.level}, zone ${esc(z.zone)}`, z))).join("") +
-      row("<strong>All</strong>", avail.data.totals);
+    // Each section is drawn only from its own successful answer; a failed one
+    // (429, 503, 403...) is reported instead of crashing the whole page.
+    if (avail.ok) {
+      const row = (name, c) => `<tr><td>${name}</td><td>${c.free}</td><td>${c.held}</td><td>${c.parked ?? "-"}</td>
+        <td>${c.outOfService}</td><td>${c.freeEvCharger}</td><td>${c.freeAccessible}</td><td>${c.total}</td></tr>`;
+      el("availability").innerHTML = `<tr><th>Level / zone</th><th>Free</th><th>Held</th><th>Parked</th><th>Out of service</th>
+        <th>Free EV</th><th>Free accessible</th><th>Total</th></tr>` +
+        avail.data.levels.flatMap((l) => l.zones.map((z) => row(`Level ${l.level}, zone ${esc(z.zone)}`, z))).join("") +
+        row("<strong>All</strong>", avail.data.totals);
+    }
 
-    el("assignments").innerHTML = `<tr><th>Assignment</th><th>Spot</th><th>Status</th><th>Entered</th><th></th></tr>` +
-      list.data.assignments.map((a) => `<tr><td class="mono">${esc(a.id)}</td><td>${esc(a.spot.label)} (L${a.spot.level})</td>
-        <td>${esc(a.status)}</td><td>${esc(when(a.enteredAt))}</td>
-        <td>${["ASSIGNED", "PAYING", "PAID"].includes(a.status)
-          ? `<button data-release="${esc(a.id)}">Let the car out (attendant)</button>` : ""}</td></tr>`).join("");
+    if (list.ok) {
+      el("assignments").innerHTML = `<tr><th>Assignment</th><th>Spot</th><th>Status</th><th>Entered</th><th></th></tr>` +
+        list.data.assignments.map((a) => `<tr><td class="mono">${esc(a.id)}</td><td>${esc(a.spot.label)} (L${a.spot.level})</td>
+          <td>${esc(a.status)}</td><td>${esc(when(a.enteredAt))}</td>
+          <td>${["ASSIGNED", "PAYING", "PAID"].includes(a.status)
+            ? `<button data-release="${esc(a.id)}">Let the car out (attendant)</button>` : ""}</td></tr>`).join("");
+    }
 
-    const flagged = spots.data.spots.filter((s) => !s.inService);
-    el("spots").innerHTML = flagged.length
-      ? `<tr><th>Spot</th><th>Level</th><th></th></tr>` + flagged.map((s) => `<tr><td>${esc(s.label)}</td><td>${s.level}</td>
-          <td><button data-restore="${esc(s.id)}">Restore</button></td></tr>`).join("")
-      : `<tr><td>None.</td></tr>`;
+    if (spots.ok) {
+      const flagged = spots.data.spots.filter((s) => !s.inService);
+      el("spots").innerHTML = flagged.length
+        ? `<tr><th>Spot</th><th>Level</th><th></th></tr>` + flagged.map((s) => `<tr><td>${esc(s.label)}</td><td>${s.level}</td>
+            <td><button data-restore="${esc(s.id)}">Restore</button></td></tr>`).join("")
+        : `<tr><td>None.</td></tr>`;
+    }
+
+    const failed = [avail, list, spots].find((r) => !r.ok);
+    if (failed) message("result", "err", errorHtml(failed));
   }
 
   document.addEventListener("click", async (event) => {

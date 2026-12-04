@@ -46,8 +46,10 @@
   </div>
 </main>
 <script>
-  let current = null;   // the saved ticket {id, ticket, ...}
-  let polling = null;
+  let current = null;            // the saved ticket {id, ticket, ...}
+  let polling = null;            // the pending timer of the ONE payment-polling loop
+  let pollRun = 0;               // bumped to retire an older loop: a stale loop sees it and stops
+  let followCheckout = false;    // also keep polling while the checkout page is open (after tapping Pay)
   let lastPaymentStatus = null;
 
   function choose() {
@@ -66,15 +68,38 @@
     for (const id of ["checkin", "taken", "pay"]) el(id).disabled = true;
   }
 
-  async function load() {
-    if (!current) return;
+  function stopPolling() {
+    pollRun++;
+    clearTimeout(polling);
+    polling = null;
+  }
+
+  // (Re)start the single polling loop. `follow` (optional) changes whether it keeps
+  // polling while the checkout page is open; omitted, the current mode is kept.
+  function startPolling(follow) {
+    stopPolling();
+    if (follow !== undefined) followCheckout = follow;
+    pollPayment(pollRun);
+  }
+
+  function resetPaymentView() {
+    stopPolling();
+    followCheckout = false;
+    lastPaymentStatus = null;
+    el("payment-panel").hidden = true;
+  }
+
+  // `withPayment: false` refreshes only the assignment: used by the polling loop itself,
+  // so a status change never restarts (and so never cuts short) the loop that noticed it.
+  async function load({ withPayment = true } = {}) {
+    if (!current) { resetPaymentView(); return; }
     const res = await api("GET", `/v1/assignments/${current.id}`, { token: sentTicket() });
     el("view").hidden = false;
     if (!res.ok) {
       el("spot").textContent = "";
       el("status").textContent = "";
       el("details").innerHTML = "";
-      el("payment-panel").hidden = true;
+      resetPaymentView();
       disableActions();
       message("result", "err", errorHtml(res));
       return;
@@ -93,20 +118,29 @@
     el("checkin").disabled = a.status !== "ASSIGNED" || !!a.checkedInAt;
     el("taken").disabled = a.status !== "ASSIGNED" || !!a.checkedInAt;
     el("pay").disabled = !["ASSIGNED", "PAYING", "RELEASED_UNPAID"].includes(a.status);
-    if (["PAYING", "PAID", "EXITED", "RELEASED_UNPAID"].includes(a.status)) loadPayment(false);
-    else el("payment-panel").hidden = true;
+    if (!["PAYING", "PAID", "EXITED", "RELEASED_UNPAID"].includes(a.status)) resetPaymentView();
+    else if (withPayment) startPolling();
   }
 
-  async function loadPayment(keepPolling) {
+  async function pollPayment(run) {
+    if (!current || run !== pollRun) return;
     const res = await api("GET", `/v1/assignments/${current.id}/payment`, { token: sentTicket() });
-    clearTimeout(polling);
-    if (res.status === 429) {   // rate limited: wait, as the contract asks
-      polling = setTimeout(() => loadPayment(keepPolling), 2000);
+    if (run !== pollRun) return;   // replaced while waiting (new loop, other ticket, Forget)
+    const again = (ms) => { polling = setTimeout(() => pollPayment(run), ms); };
+    if (res.status === 429) { again(2000); return; }            // rate limited: wait, as the contract asks
+    if (res.status === 0 || res.status >= 500) {                 // transient: keep trying, and say so
+      message("result", "warn", "Connection problem while checking the payment; retrying...");
+      again(3000);
       return;
     }
-    if (!res.ok) return;
+    if (!res.ok) {
+      if (res.status === 404) { el("payment-panel").hidden = true; return; }  // this ticket has no payment
+      message("result", "err", errorHtml(res));
+      return;
+    }
     const p = res.data;
-    if (lastPaymentStatus !== null && lastPaymentStatus !== p.status) load();
+    if (el("result").textContent.startsWith("Connection problem")) el("result").innerHTML = "";  // recovered
+    const changed = lastPaymentStatus !== null && lastPaymentStatus !== p.status;
     lastPaymentStatus = p.status;
     el("payment-panel").hidden = false;
     const lines = `<p>${money(p.amountCents)} for ${p.durationMinutes} min - payment <span class="mono">${esc(p.id)}</span>
@@ -122,58 +156,70 @@
     } else {
       el("payment").innerHTML = lines + `<div class="msg">Preparing your checkout page...</div>`;
     }
-    const waiting = p.nextAction === "WAIT" || (p.nextAction === "OPEN_CHECKOUT" && keepPolling);
-    if (waiting) polling = setTimeout(() => loadPayment(keepPolling), 2000);  // every 2 s, per the contract
+    if (changed) load({ withPayment: false });   // update the assignment; this loop carries on
+    const waiting = p.nextAction === "WAIT" || (p.nextAction === "OPEN_CHECKOUT" && followCheckout);
+    if (waiting) again(2000);  // every 2 s, per the contract
   }
 
   el("which").onchange = () => {
     current = ticketById(el("which").value);
     el("ticket").value = current ? current.ticket : "";
-    localStorage.setItem("dibs.current", current.id);
-    lastPaymentStatus = null;
+    if (current) localStorage.setItem("dibs.current", current.id);
+    resetPaymentView();
     load();
   };
-  el("refresh").onclick = load;
+  el("refresh").onclick = () => load();
   el("forget").onclick = () => {
-    clearTimeout(polling);
+    resetPaymentView();
     localStorage.removeItem("dibs.tickets");
     localStorage.removeItem("dibs.current");
     location.hash = "";
     el("view").hidden = true;
-    el("payment-panel").hidden = true;
     choose();
   };
 
   el("checkin").onclick = async () => {
+    if (!current) return;
     const res = await api("POST", `/v1/assignments/${current.id}/check-in`, { token: sentTicket() });
     await load();
     res.ok ? message("result", "ok", "Checked in: the spot now counts as parked.") : message("result", "err", errorHtml(res));
   };
 
   el("taken").onclick = async () => {
+    if (!current) return;
     const res = await api("POST", `/v1/assignments/${current.id}/reassign`,
                           { token: sentTicket(), body: {}, idempotencyKey: newKey() });
     if (!res.ok) { message("result", "err", errorHtml(res)); return; }
     saveTicket(res.data);
     location.hash = "id=" + res.data.id;
+    resetPaymentView();
     choose(); await load();
     message("result", "ok", `Sorry about that. Your new spot is <strong>${esc(res.data.spot.label)}, Level ${res.data.spot.level}</strong>,
       with ${money(res.data.creditCents)} credit. A new ticket replaced the old one.`);
   };
 
   el("pay").onclick = async () => {
+    if (!current) return;
     const res = await api("POST", `/v1/assignments/${current.id}/payment`, { token: sentTicket() });
     if (!res.ok) { message("result", "err", errorHtml(res)); return; }
-    message("result", "ok", `Payment ${res.status === 202 ? "accepted (202): the checkout is prepared in the background" : "complete"}.`);
-    loadPayment(true);
+    const said = {
+      WAIT: "Payment accepted: the checkout page is being prepared in the background.",
+      OPEN_CHECKOUT: "Your checkout page is ready.",
+      NONE: "Nothing left to pay.",
+      SEE_ATTENDANT: "The payment provider cannot be reached right now.",
+    };
+    message("result", "ok", esc(said[res.data.nextAction] || `Payment ${res.data.status}.`));
+    startPolling(true);
   };
 
   choose();
-  const backFromCheckout = new URLSearchParams(location.search).get("paid");
+  const params = new URLSearchParams(location.search);
+  const backFromCheckout = params.get("paid");
+  if (backFromCheckout) history.replaceState(null, "", location.pathname + location.hash);  // a reload must not repeat this
   load().then(() => {
-    if (backFromCheckout) {
+    if (backFromCheckout && current) {
       message("result", "ok", "Back from the payment page: waiting for the confirmation...");
-      loadPayment(true);
+      startPolling(true);
     }
   });
 </script>
