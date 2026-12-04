@@ -226,6 +226,51 @@ def test_a_ticket_cannot_act_as_a_kiosk(client, token):
     assert res.status_code == 403
 
 
+# --- check-in, the exit gate and the operator ----------------------------------------------------------------
+
+def test_check_in_over_http(client, token):
+    mine = create(client, token, "key-http-40").get_json()
+    res = client.post(f"/v1/assignments/{mine['id']}/check-in", headers=auth(mine["ticket"]))
+    assert res.status_code == 200 and res.get_json()["checkedInAt"]
+    avail = client.get(f"/v1/garages/{GARAGE}/availability", headers=auth(token("entry-kiosk"))).get_json()
+    assert avail["totals"]["parked"] == 1
+
+
+def test_exit_needs_a_real_ticket_in_the_body(client, token):
+    mine = create(client, token, "key-http-41").get_json()
+    exit_kiosk = auth(token("exit-kiosk"))
+    url = f"/v1/assignments/{mine['id']}/exit"
+    forged = mine["ticket"][:-4] + ("AAAA" if not mine["ticket"].endswith("AAAA") else "BBBB")
+    assert client.post(url, json={"ticket": forged}, headers=exit_kiosk).status_code == 401
+    kiosk_token = token("entry-kiosk")  # a valid token, but not a Dibs ticket
+    assert client.post(url, json={"ticket": kiosk_token}, headers=exit_kiosk).status_code == 401
+    assert client.post(url, json={}, headers=exit_kiosk).status_code == 422
+    res = client.post(url, json={"ticket": mine["ticket"]}, headers=exit_kiosk)
+    assert res.status_code == 409 and res.get_json()["error"] == "NOT_PAID"
+
+
+def test_only_the_exit_kiosk_opens_the_gate_and_only_operators_release(client, token):
+    mine = create(client, token, "key-http-42").get_json()
+    url = f"/v1/assignments/{mine['id']}"
+    assert client.post(f"{url}/exit", json={"ticket": mine["ticket"]},
+                       headers=auth(token("entry-kiosk"))).status_code == 403
+    assert client.post(f"{url}/attendant-release", headers=auth(token("exit-kiosk"))).status_code == 403
+    assert client.post(f"{url}/attendant-release", headers=auth(mine["ticket"])).status_code == 403
+    res = client.post(f"{url}/attendant-release", headers=auth(token("operator")))
+    assert res.status_code == 200 and res.get_json()["status"] == "RELEASED_UNPAID"
+
+
+def test_operator_lists_are_validated(client, token):
+    op = auth(token("operator"))
+    assert client.get(f"/v1/garages/{GARAGE}/assignments?status=RELEASED_UNPAID", headers=op).status_code == 200
+    for query in ("status=released;drop", "limit=0", "limit=999", "limit=abc"):
+        res = client.get(f"/v1/garages/{GARAGE}/assignments?{query}", headers=op)
+        assert res.status_code == 422 and res.get_json()["error"] == "VALIDATION_FAILED", query
+    assert client.get(f"/v1/garages/{GARAGE}/spots", headers=op).status_code == 200
+    assert client.get(f"/v1/garages/{GARAGE}/spots", headers=auth(token("entry-kiosk"))).status_code == 403
+    assert client.post(f"/v1/garages/{GARAGE}/spots/not-a-spot/restore", headers=op).status_code == 404
+
+
 # --- webhooks: authenticated by Stripe's signature, not by a token ------------------------------------------
 
 def _event(payment_id):

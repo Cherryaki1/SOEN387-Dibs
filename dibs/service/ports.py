@@ -52,6 +52,8 @@ class AssignmentRepository:
     def get(self, assignment_id): ...  # -> Assignment or None
     def add(self, assignment): ...
     def save(self, assignment): ...  # version-checked; raises ConcurrencyConflict if stale
+    def list_for_garage(self, garage_id, status=None, limit=50): ...  # newest first
+    def holding_for_garage(self, garage_id): ...  # assignments that hold a spot now
 
 
 class PaymentRepository:

@@ -18,7 +18,7 @@ import json
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError, OperationalError
 
-from ..domain.model import Assignment, Garage, Needs, Payment, Spot, Tariff
+from ..domain.model import HOLDING_STATUSES, Assignment, Garage, Needs, Payment, Spot, Tariff
 from ..service.ports import (
     ConcurrencyConflict,
     OutboxTask,
@@ -130,8 +130,8 @@ class SqlSpotRepository:
 
 ASSIGNMENT_COLUMNS = (
     "id, garage_id, spot_id, visit_id, status, needs_accessible, needs_ev_charger, entered_at, "
-    "credit_cents, reassign_count, replaces, replaced_by, payment_id, paid_at, exited_at, "
-    "ended_at, version")
+    "credit_cents, reassign_count, replaces, replaced_by, payment_id, checked_in_at, paid_at, "
+    "exited_at, ended_at, version")
 
 
 def _assignment(row):
@@ -140,7 +140,8 @@ def _assignment(row):
         needs=Needs(row["needs_accessible"], row["needs_ev_charger"]), status=row["status"],
         entered_at=row["entered_at"], credit_cents=row["credit_cents"],
         reassign_count=row["reassign_count"], replaces=row["replaces"],
-        replaced_by=row["replaced_by"], payment_id=row["payment_id"], paid_at=row["paid_at"],
+        replaced_by=row["replaced_by"], payment_id=row["payment_id"],
+        checked_in_at=row["checked_in_at"], paid_at=row["paid_at"],
         exited_at=row["exited_at"], ended_at=row["ended_at"], version=row["version"])
 
 
@@ -151,7 +152,7 @@ def _assignment_params(a):
         "needs_ev_charger": a.needs.ev_charger, "entered_at": a.entered_at,
         "credit_cents": a.credit_cents, "reassign_count": a.reassign_count,
         "replaces": a.replaces, "replaced_by": a.replaced_by, "payment_id": a.payment_id,
-        "paid_at": a.paid_at, "exited_at": a.exited_at, "ended_at": a.ended_at,
+        "checked_in_at": a.checked_in_at, "paid_at": a.paid_at, "exited_at": a.exited_at, "ended_at": a.ended_at,
         # The safety-net column mirrors the domain's rule for "holds its spot".
         "active_spot_id": a.spot_id if a.holds_spot else None,
         "version": a.version,
@@ -171,22 +172,39 @@ class SqlAssignmentRepository:
         self.conn.execute(text(
             "INSERT INTO assignments (id, garage_id, spot_id, visit_id, status, needs_accessible, "
             "needs_ev_charger, entered_at, credit_cents, reassign_count, replaces, replaced_by, "
-            "payment_id, paid_at, exited_at, ended_at, active_spot_id, version) "
+            "payment_id, checked_in_at, paid_at, exited_at, ended_at, active_spot_id, version) "
             "VALUES (:id, :garage_id, :spot_id, :visit_id, :status, :needs_accessible, "
             ":needs_ev_charger, :entered_at, :credit_cents, :reassign_count, :replaces, :replaced_by, "
-            ":payment_id, :paid_at, :exited_at, :ended_at, :active_spot_id, :version)"),
+            ":payment_id, :checked_in_at, :paid_at, :exited_at, :ended_at, :active_spot_id, :version)"),
             _assignment_params(a))
 
     def save(self, a):
         """Optimistic: write only if nobody changed the row since we read it."""
         result = self.conn.execute(text(
             "UPDATE assignments SET status = :status, replaced_by = :replaced_by, "
-            "payment_id = :payment_id, paid_at = :paid_at, exited_at = :exited_at, "
+            "payment_id = :payment_id, checked_in_at = :checked_in_at, paid_at = :paid_at, "
+            "exited_at = :exited_at, "
             "ended_at = :ended_at, active_spot_id = :active_spot_id, version = version + 1 "
             "WHERE id = :id AND version = :version"), _assignment_params(a))
         if result.rowcount != 1:
             raise ConcurrencyConflict(f"assignment {a.id} changed since it was read")
         a.version += 1
+
+    def list_for_garage(self, garage_id, status=None, limit=50):
+        sql = f"SELECT {ASSIGNMENT_COLUMNS} FROM assignments WHERE garage_id = :g"
+        params = {"g": garage_id, "limit": limit}
+        if status:
+            sql += " AND status = :status"
+            params["status"] = status
+        sql += " ORDER BY created_at DESC, id LIMIT :limit"
+        return [_assignment(r) for r in self.conn.execute(text(sql), params).mappings()]
+
+    def holding_for_garage(self, garage_id):
+        rows = self.conn.execute(text(
+            f"SELECT {ASSIGNMENT_COLUMNS} FROM assignments "
+            "WHERE garage_id = :g AND status = ANY(:statuses)"),
+            {"g": garage_id, "statuses": sorted(HOLDING_STATUSES)}).mappings()
+        return [_assignment(r) for r in rows]
 
 
 PAYMENT_COLUMNS = (

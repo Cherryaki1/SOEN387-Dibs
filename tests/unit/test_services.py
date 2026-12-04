@@ -9,6 +9,11 @@ from dibs.service.support import idempotent_request
 from conftest import GARAGE, OTHER_GARAGE
 
 ENTRY = Caller("kiosk", "kiosk:lane-1", GARAGE, frozenset({"assignments:create"}))
+EXIT = Caller("kiosk", "kiosk:exit-1", GARAGE, frozenset({"assignments:exit"}))
+OPERATOR = Caller("operator", "operator:alice", GARAGE,
+                  frozenset({"assignments:read", "assignments:release", "spots:manage"}))
+OTHER_OPERATOR = Caller("operator", "operator:bob", OTHER_GARAGE,
+                        frozenset({"assignments:read", "assignments:release", "spots:manage"}))
 
 
 def ticket_caller(assignment):
@@ -20,6 +25,14 @@ def create(services, key="key-0001", ev=False, accessible=False, caller=ENTRY, g
     body = '{"needs":{"evCharger":%s}}' % ("true" if ev else "false")
     request = idempotent_request(caller, key, "createAssignment", garage, body)
     return services.assignments.create(caller, garage, accessible, ev, request)
+
+
+def paid(services, assignment):
+    me = ticket_caller(assignment)
+    payment = services.payments.start(me, assignment["id"]).value
+    services.payments.run_due_tasks()
+    services.payments.confirm(payment["id"])
+    return me
 
 
 # --- createAssignment ---------------------------------------------------------------------
@@ -262,3 +275,111 @@ def test_availability_reports_held_and_free(services):
     create(services, "key-avail1")
     totals = services.garages.availability(ENTRY, GARAGE).value["totals"]
     assert (totals["held"], totals["free"], totals["total"]) == (1, 4, 5)
+
+
+def test_availability_counts_a_checked_in_car_as_parked(services):
+    assignment = create(services, "key-avail2").value
+    services.assignments.check_in(ticket_caller(assignment), assignment["id"])
+    totals = services.garages.availability(ENTRY, GARAGE).value["totals"]
+    assert (totals["held"], totals["parked"], totals["free"]) == (1, 1, 4)
+
+
+# --- check-in -------------------------------------------------------------------------------------
+
+def test_check_in_is_idempotent_and_only_for_the_ticket_holder(services):
+    mine, theirs = create(services, "key-chk001").value, create(services, "key-chk002").value
+    me = ticket_caller(mine)
+    first = services.assignments.check_in(me, mine["id"]).value
+    again = services.assignments.check_in(me, mine["id"]).value
+    assert first["checkedInAt"] == again["checkedInAt"]
+    assert services.assignments.check_in(me, theirs["id"]).code == "NOT_FOUND"
+    request = idempotent_request(me, "key-chk003", "reassignAssignment", mine["id"], "{}")
+    assert services.assignments.reassign(me, mine["id"], request).code == "INVALID_STATE"
+
+
+# --- leaving ---------------------------------------------------------------------------------------
+
+def test_exit_before_paying_then_after(services):
+    assignment = create(services, "key-exit01").value
+    assert services.assignments.exit(EXIT, assignment["id"], assignment["id"]).code == "NOT_PAID"
+    paid(services, assignment)
+    done = services.assignments.exit(EXIT, assignment["id"], assignment["id"])
+    assert done.ok and done.value["status"] == "EXITED" and done.value["gate"] == "OPEN"
+    assert services.garages.availability(EXIT, GARAGE).value["totals"]["held"] == 0, "the spot is free again"
+
+
+def test_exit_with_another_cars_ticket_is_refused(services):
+    mine, other = create(services, "key-exit02").value, create(services, "key-exit03").value
+    paid(services, mine)
+    assert services.assignments.exit(EXIT, mine["id"], other["id"]).code == "NOT_FOUND"
+
+
+def test_exit_kiosk_of_another_garage_is_refused(services):
+    assignment = create(services, "key-exit05").value
+    paid(services, assignment)
+    elsewhere = Caller("kiosk", "kiosk:exit-9", OTHER_GARAGE, frozenset({"assignments:exit"}))
+    assert services.assignments.exit(elsewhere, assignment["id"], assignment["id"]).code == "FORBIDDEN"
+
+
+def test_exit_retry_window_then_ticket_spent(services, clock):
+    assignment = create(services, "key-exit04").value
+    paid(services, assignment)
+    first = services.assignments.exit(EXIT, assignment["id"], assignment["id"])
+    retry = services.assignments.exit(EXIT, assignment["id"], assignment["id"])
+    assert retry.value == first.value, "the kiosk's own retry gets the same answer"
+    clock.advance(minutes=5)
+    assert services.assignments.exit(EXIT, assignment["id"], assignment["id"]).code == "TICKET_ALREADY_USED"
+
+
+# --- the human step: attendant release, then pay later --------------------------------------------
+
+def test_provider_down_attendant_releases_and_the_driver_pays_later(services, gateway, clock):
+    assignment = create(services, "key-att001").value
+    me = ticket_caller(assignment)
+    services.payments.start(me, assignment["id"])
+    gateway.mode = "down"
+    services.payments.run_due_tasks()
+    clock.advance(seconds=61)
+    services.payments.run_due_tasks()
+    assert services.payments.get(me, assignment["id"]).value["nextAction"] == "SEE_ATTENDANT"
+
+    released = services.assignments.release_by_attendant(OPERATOR, assignment["id"]).value
+    assert released["status"] == "RELEASED_UNPAID" and released["gate"] == "OPEN"
+    assert services.assignments.release_by_attendant(OPERATOR, assignment["id"]).ok  # idempotent
+    unpaid = services.garages.list_assignments(OPERATOR, GARAGE, status="RELEASED_UNPAID").value
+    assert [a["id"] for a in unpaid["assignments"]] == [assignment["id"]]
+    assert services.garages.availability(OPERATOR, GARAGE).value["totals"]["held"] == 0
+
+    gateway.mode = "ok"
+    again = services.payments.start(me, assignment["id"]).value
+    assert again["status"] == "PENDING"
+    services.payments.run_due_tasks()
+    services.payments.confirm(again["id"])
+    assert services.assignments.get(me, assignment["id"]).value["status"] == "EXITED"
+
+
+def test_an_operator_cannot_release_another_garages_car(services):
+    assignment = create(services, "key-att002").value
+    assert services.assignments.release_by_attendant(OTHER_OPERATOR, assignment["id"]).code == "NOT_FOUND"
+
+
+# --- the operator dashboard --------------------------------------------------------------------------
+
+def test_a_spot_reported_taken_can_be_restored_by_the_operator(services):
+    first = create(services, "key-rst001").value
+    me = ticket_caller(first)
+    request = idempotent_request(me, "key-rst002", "reassignAssignment", first["id"], "{}")
+    services.assignments.reassign(me, first["id"], request)
+    spots = {s["id"]: s for s in services.garages.list_spots(OPERATOR, GARAGE).value["spots"]}
+    flagged = spots[first["spot"]["id"]]
+    assert flagged["inService"] is False
+    restored = services.garages.restore_spot(OPERATOR, GARAGE, flagged["id"]).value
+    assert restored["inService"] is True
+    assert services.garages.restore_spot(OPERATOR, GARAGE, flagged["id"]).ok  # idempotent
+
+
+def test_operator_views_are_limited_to_their_garage(services):
+    assert services.garages.list_spots(OTHER_OPERATOR, GARAGE).code == "FORBIDDEN"
+    assert services.garages.list_assignments(OTHER_OPERATOR, GARAGE).code == "FORBIDDEN"
+    spot_of_garage = services.garages.list_spots(OPERATOR, GARAGE).value["spots"][0]["id"]
+    assert services.garages.restore_spot(OTHER_OPERATOR, OTHER_GARAGE, spot_of_garage).code == "NOT_FOUND"

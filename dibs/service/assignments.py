@@ -36,6 +36,7 @@ from .support import (
     owns_assignment,
     run_idempotent,
     utc_now,
+    with_retries,
 )
 
 log = logging.getLogger("dibs.service.assignments")
@@ -148,3 +149,71 @@ class AssignmentService:
             return Outcome.success(self._with_ticket(new, new_spot))
 
         return run_idempotent(self.uow_factory, request, work, self.settings.max_attempts)
+
+    # -- checkIn ---------------------------------------------------------------------------
+
+    def check_in(self, caller, assignment_id):
+        def work():
+            with self.uow_factory() as uow:
+                assignment = uow.assignments.get(assignment_id)
+                if assignment is None or not owns_assignment(caller, assignment):
+                    return Outcome.failure(NOT_FOUND, "No such assignment, or the ticket does not match it.")
+                try:
+                    changed = assignment.check_in(self.clock())
+                except DomainError as err:
+                    return Outcome.failure(err.code, str(err))
+                if changed:
+                    uow.assignments.save(assignment)
+                return Outcome.success(assignment_dto(assignment, uow.spots.get(assignment.spot_id)))
+
+        return with_retries(self.settings.max_attempts, work)
+
+    # -- exitGarage ------------------------------------------------------------------------
+
+    def exit(self, caller, assignment_id, ticket_assignment_id):
+        """`caller` is the exit kiosk; `ticket_assignment_id` comes from the ticket it
+        scanned (already verified by the interface layer)."""
+        if ticket_assignment_id != assignment_id:
+            return Outcome.failure(NOT_FOUND, "The ticket does not match this assignment.")
+
+        def work():
+            with self.uow_factory() as uow:
+                assignment = uow.assignments.get(assignment_id)
+                if assignment is None:
+                    return Outcome.failure(NOT_FOUND, "No such assignment.")
+                if assignment.garage_id != caller.garage_id:
+                    return Outcome.failure(FORBIDDEN, "This kiosk is not allowed in this garage.")
+                spot = uow.spots.get(assignment.spot_id, lock=True)  # lock order: spot, then assignment
+                try:
+                    left_now = assignment.exit(spot, self.clock())
+                except DomainError as err:
+                    return Outcome.failure(err.code, str(err))
+                if left_now:
+                    uow.assignments.save(assignment)
+                    uow.spots.save(spot)
+                    log.info("car exited", extra={"assignment": assignment.id, "spot": spot.label})
+                return Outcome.success({**assignment_dto(assignment, spot), "gate": "OPEN"})
+
+        return with_retries(self.settings.max_attempts, work)
+
+    # -- attendantRelease: the human step when payment is impossible ---------------------------
+
+    def release_by_attendant(self, caller, assignment_id):
+        def work():
+            with self.uow_factory() as uow:
+                assignment = uow.assignments.get(assignment_id)
+                if assignment is None or assignment.garage_id != caller.garage_id:
+                    return Outcome.failure(NOT_FOUND, "No such assignment in this garage.")
+                spot = uow.spots.get(assignment.spot_id, lock=True)
+                try:
+                    changed = assignment.release_by_attendant(spot, self.clock())
+                except DomainError as err:
+                    return Outcome.failure(err.code, str(err))
+                if changed:
+                    uow.assignments.save(assignment)
+                    uow.spots.save(spot)
+                    log.warning("attendant released car", extra={"assignment": assignment.id,
+                                                                 "status": assignment.status})
+                return Outcome.success({**assignment_dto(assignment, spot), "gate": "OPEN"})
+
+        return with_retries(self.settings.max_attempts, work)

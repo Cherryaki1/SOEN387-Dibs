@@ -10,7 +10,8 @@ import jwt
 
 ROLES = {
     "entry-kiosk": ("kiosk", "assignments:create availability:read"),
-    "operator": ("operator", "availability:read assignments:read"),
+    "exit-kiosk": ("kiosk", "assignments:exit availability:read"),
+    "operator": ("operator", "availability:read assignments:read assignments:release spots:manage"),
 }
 
 

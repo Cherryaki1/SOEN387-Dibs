@@ -116,6 +116,15 @@ class _Assignments:
         a.version += 1
         self.s.assignments[a.id] = copy.deepcopy(a)
 
+    def list_for_garage(self, garage_id, status=None, limit=50):
+        found = [a for a in self.s.assignments.values()
+                 if a.garage_id == garage_id and (status is None or a.status == status)]
+        return copy.deepcopy(list(reversed(found))[:limit])  # newest first, like ORDER BY created_at DESC
+
+    def holding_for_garage(self, garage_id):
+        return [copy.deepcopy(a) for a in self.s.assignments.values()
+                if a.garage_id == garage_id and a.holds_spot]
+
 
 class _Payments:
     def __init__(self, s):

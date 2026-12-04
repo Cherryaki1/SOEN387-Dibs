@@ -201,6 +201,7 @@ class Assignment:
     replaces: str = None
     replaced_by: str = None
     payment_id: str = None
+    checked_in_at: datetime = None
     paid_at: datetime = None
     exited_at: datetime = None
     ended_at: datetime = None
@@ -230,11 +231,24 @@ class Assignment:
     def exit_by(self):
         return self.paid_at + EXIT_WINDOW if self.paid_at and self.status == PAID else None
 
+    # -- check-in --------------------------------------------------------------------
+
+    def check_in(self, now):
+        """The driver confirms they parked. Idempotent. Returns True if state changed."""
+        if self.checked_in_at is not None:
+            return False
+        if self.status != ASSIGNED:
+            raise InvalidState(f"A {self.status} ticket cannot check in.")
+        self.checked_in_at = now
+        return True
+
     # -- "my spot is taken" ---------------------------------------------------------
 
     def ensure_can_reassign(self):
         if self.status != ASSIGNED:
             raise InvalidState(f"A {self.status} ticket cannot be reassigned.")
+        if self.checked_in_at is not None:
+            raise InvalidState("You checked in at this spot, so it cannot be reassigned.")
         if self.reassign_count >= MAX_REASSIGNS_PER_VISIT:
             raise ReassignLimitReached()
 
@@ -436,17 +450,20 @@ class Payment:
 class Counts:
     free: int = 0
     held: int = 0
+    parked: int = 0  # held, and the driver checked in
     out_of_service: int = 0
     total: int = 0
     free_ev_charger: int = 0
     free_accessible: int = 0
 
-    def add(self, spot):
+    def add(self, spot, parked):
         self.total += 1
         if not spot.in_service:
             self.out_of_service += 1
         if spot.held_by is not None:
             self.held += 1
+            if parked:
+                self.parked += 1
         if spot.is_free:
             self.free += 1
             self.free_ev_charger += spot.ev_charger
@@ -459,10 +476,11 @@ class Availability:
     by_zone: dict = field(default_factory=dict)  # (level, zone) -> Counts
 
 
-def count_availability(spots):
-    """Free / held / out-of-service counts, per level and zone."""
+def count_availability(spots, checked_in_assignment_ids=()):
+    """Free / held / parked / out-of-service counts, per level and zone."""
     result = Availability()
     for spot in sorted(spots, key=lambda s: (s.level, s.zone)):
-        result.totals.add(spot)
-        result.by_zone.setdefault((spot.level, spot.zone), Counts()).add(spot)
+        parked = spot.held_by in checked_in_assignment_ids
+        result.totals.add(spot, parked)
+        result.by_zone.setdefault((spot.level, spot.zone), Counts()).add(spot, parked)
     return result

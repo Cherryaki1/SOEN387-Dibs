@@ -33,6 +33,15 @@ def spot_summary_dto(spot):
     }
 
 
+def spot_dto(spot):
+    """The operator's view of a spot: the summary plus its state."""
+    d = spot_summary_dto(spot)
+    d.update({"rank": spot.rank, "inService": spot.in_service, "held": spot.held_by is not None})
+    if spot.held_by:
+        d["heldBy"] = spot.held_by
+    return d
+
+
 def assignment_dto(assignment, spot):
     return _without_none({
         "id": assignment.id,
@@ -46,6 +55,7 @@ def assignment_dto(assignment, spot):
         "reassignCount": assignment.reassign_count,
         "replaces": assignment.replaces,
         "replacedBy": assignment.replaced_by,
+        "checkedInAt": timestamp(assignment.checked_in_at),
         "paidAt": timestamp(assignment.paid_at),
         "exitBy": timestamp(assignment.exit_by),
         "exitedAt": timestamp(assignment.exited_at),
@@ -73,6 +83,7 @@ def counts_dto(counts):
     return {
         "free": counts.free,
         "held": counts.held,
+        "parked": counts.parked,
         "outOfService": counts.out_of_service,
         "total": counts.total,
         "freeEvCharger": counts.free_ev_charger,

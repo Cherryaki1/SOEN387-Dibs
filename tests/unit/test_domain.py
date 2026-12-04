@@ -233,6 +233,22 @@ def test_restore_puts_a_spot_back_in_service():
     assert s.is_free
 
 
+def test_check_in_is_idempotent_and_ends_reassignment():
+    a = new_assignment()
+    assert a.check_in(T0) is True
+    assert a.check_in(T0 + timedelta(minutes=5)) is False
+    assert a.checked_in_at == T0
+    with pytest.raises(errors.InvalidState):
+        a.ensure_can_reassign()  # the driver confirmed parking there
+
+
+def test_only_an_assigned_ticket_can_check_in():
+    a = new_assignment()
+    a.start_payment("pay_000001", TARIFF, "cad", T0)
+    with pytest.raises(errors.InvalidState):
+        a.check_in(T0)
+
+
 def test_availability_counts():
     spots = [spot("A-01", ev=True), spot("B-01", rank=2), spot("C-01", rank=3, in_service=False),
              spot("D-01", rank=4, accessible=True)]
@@ -240,3 +256,11 @@ def test_availability_counts():
     t = count_availability(spots).totals
     assert (t.free, t.held, t.out_of_service, t.total, t.free_ev_charger, t.free_accessible) == \
         (2, 1, 1, 4, 1, 1)
+
+
+def test_availability_counts_parked_cars():
+    spots = [spot("A-01"), spot("B-01", rank=2), spot("C-01", rank=3)]
+    spots[0].hold("asg_parked")
+    spots[1].hold("asg_onitsway")
+    t = count_availability(spots, checked_in_assignment_ids={"asg_parked"}).totals
+    assert (t.free, t.held, t.parked) == (1, 2, 1)

@@ -8,13 +8,14 @@ No business rule lives here. Swap Flask for gRPC and only this file changes.
 
 import json
 import logging
+import re
 
 from flask import Blueprint, current_app, g, jsonify, request
 
 from ..integration.stripe import paid_payment_id, verify_signature
 from ..logs import current_correlation_id
 from ..service.support import idempotent_request
-from .auth import authenticated, require_scope
+from .auth import InvalidToken, authenticated, require_scope
 from .contract import canonical, parse_json
 from .errors import ApiError, status_for
 
@@ -22,9 +23,11 @@ log = logging.getLogger("dibs.interface")
 
 bp = Blueprint("v1", __name__, url_prefix="/v1")
 
+STATUS_FILTER = re.compile(r"^[A-Z_]{1,32}$")
+
 # Who may call what. Ownership is checked in the service layer.
 READ_GARAGE = ("availability:read", "ticket")
-READ_ASSIGNMENT = ("ticket", "assignments:read", "assignments:create")
+READ_ASSIGNMENT = ("ticket", "assignments:read", "assignments:create", "assignments:exit")
 
 
 def _container():
@@ -114,6 +117,43 @@ def create_assignment(garage_id):
     return respond(outcome, 201, location)
 
 
+# --- The operator dashboard --------------------------------------------------------------------
+
+
+@bp.get("/garages/<garage_id>/assignments")
+@authenticated
+@require_scope("assignments:read")
+def list_assignments(garage_id):
+    _contract().check_id("GarageId", garage_id)
+    status = request.args.get("status")
+    if status is not None and not STATUS_FILTER.match(status):
+        raise ApiError("VALIDATION_FAILED", "status must be an assignment status, e.g. RELEASED_UNPAID.")
+    try:
+        limit = int(request.args.get("limit", "50"))
+    except ValueError:
+        limit = 0
+    if not 1 <= limit <= 200:
+        raise ApiError("VALIDATION_FAILED", "limit must be an integer from 1 to 200.")
+    return respond(_services().garages.list_assignments(g.caller, garage_id, status, limit))
+
+
+@bp.get("/garages/<garage_id>/spots")
+@authenticated
+@require_scope("spots:manage")
+def list_spots(garage_id):
+    _contract().check_id("GarageId", garage_id)
+    return respond(_services().garages.list_spots(g.caller, garage_id))
+
+
+@bp.post("/garages/<garage_id>/spots/<spot_id>/restore")
+@authenticated
+@require_scope("spots:manage")
+def restore_spot(garage_id, spot_id):
+    _contract().check_id("GarageId", garage_id)
+    _contract().check_id("SpotId", spot_id)
+    return respond(_services().garages.restore_spot(g.caller, garage_id, spot_id))
+
+
 # --- Assignments ------------------------------------------------------------------------------
 
 
@@ -137,6 +177,37 @@ def reassign(assignment_id):
     outcome = _services().assignments.reassign(g.caller, assignment_id, idem)
     location = f"/v1/assignments/{outcome.value['id']}" if outcome.ok else None
     return respond(outcome, 201, location)
+
+
+@bp.post("/assignments/<assignment_id>/check-in")
+@authenticated
+@require_scope("ticket")
+def check_in(assignment_id):
+    _contract().check_id("AssignmentId", assignment_id)
+    return respond(_services().assignments.check_in(g.caller, assignment_id))
+
+
+@bp.post("/assignments/<assignment_id>/exit")
+@authenticated
+@require_scope("assignments:exit")
+def exit_garage(assignment_id):
+    _contract().check_id("AssignmentId", assignment_id)
+    body = _body("ExitRequest", optional=False)
+    try:  # the scanned ticket is a credential too: verified exactly like a Bearer token
+        ticket = _container().verifier.caller(body["ticket"])
+    except InvalidToken:
+        raise ApiError("UNAUTHENTICATED", "The scanned ticket is not valid.") from None
+    if ticket.kind != "ticket":
+        raise ApiError("UNAUTHENTICATED", "The scanned code is not a Dibs ticket.")
+    return respond(_services().assignments.exit(g.caller, assignment_id, ticket.assignment_id))
+
+
+@bp.post("/assignments/<assignment_id>/attendant-release")
+@authenticated
+@require_scope("assignments:release")
+def attendant_release(assignment_id):
+    _contract().check_id("AssignmentId", assignment_id)
+    return respond(_services().assignments.release_by_attendant(g.caller, assignment_id))
 
 
 # --- Payments ---------------------------------------------------------------------------------
