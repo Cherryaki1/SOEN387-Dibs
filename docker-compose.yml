@@ -3,6 +3,9 @@
 #   http://localhost:8080        test front end
 #   http://localhost:8000        the Dibs API
 #   http://localhost:8090/_admin the mock payment provider's failure switches
+#   http://localhost:8081        Swagger UI for the v1.1 and v1.0 contracts
+#
+# On a server, set the address browsers use to reach it:  PUBLIC_HOST=203.0.113.7 docker compose up -d --build
 #
 # Secrets are generated on first start into named volumes (never in Git, never
 # in this file). STRIPE_* in a .env file switches from the mock to real Stripe test mode.
@@ -74,7 +77,7 @@ services:
       IDP_PUBLIC_KEY_FILE: /run/secrets/dibs/idp_public.pem
       TICKET_PRIVATE_KEY_FILE: /run/secrets/dibs/ticket_private.pem
       TICKET_PUBLIC_KEY_FILE: /run/secrets/dibs/ticket_public.pem
-      CORS_ORIGINS: http://localhost:8080
+      CORS_ORIGINS: http://${PUBLIC_HOST:-localhost}:8080,http://${PUBLIC_HOST:-localhost}:8081
       RATE_LIMIT_KIOSK_PER_MIN: ${RATE_LIMIT_KIOSK_PER_MIN:-120}
       RATE_LIMIT_TICKET_PER_MIN: ${RATE_LIMIT_TICKET_PER_MIN:-60}
       RATE_LIMIT_OPERATOR_PER_MIN: ${RATE_LIMIT_OPERATOR_PER_MIN:-300}
@@ -99,8 +102,8 @@ services:
     command: ["python", "-m", "dibs.worker"]
     environment:
       <<: *dibs-env
-      PAYMENT_SUCCESS_URL: http://localhost:8080/driver.html?paid=1
-      PAYMENT_CANCEL_URL: http://localhost:8080/driver.html
+      PAYMENT_SUCCESS_URL: http://${PUBLIC_HOST:-localhost}:8080/driver.html?paid=1
+      PAYMENT_CANCEL_URL: http://${PUBLIC_HOST:-localhost}:8080/driver.html
       PAYMENT_GIVE_UP_SECONDS: ${PAYMENT_GIVE_UP_SECONDS:-60}
       RECONCILE_AFTER_SECONDS: ${RECONCILE_AFTER_SECONDS:-30}
     volumes:
@@ -120,7 +123,7 @@ services:
     command: ["python", "mockstripe/app.py"]
     environment:
       PORT: "8090"
-      PUBLIC_URL: http://localhost:8090
+      PUBLIC_URL: http://${PUBLIC_HOST:-localhost}:8090
       WEBHOOK_URL: http://api:8000/v1/webhooks/stripe
       STRIPE_SECRET_KEY_FILE: /run/secrets/dibs/stripe_secret_key
       STRIPE_WEBHOOK_SECRET_FILE: /run/secrets/dibs/stripe_webhook_secret
@@ -132,6 +135,21 @@ services:
       keys: { condition: service_completed_successfully }
     restart: unless-stopped
 
+  # Swagger UI for the contracts, as its own container. It reads them from the API,
+  # which points "Try it out" back at itself; the browser calls the API directly.
+  swagger:
+    image: swaggerapi/swagger-ui:v5.17.14
+    environment:
+      URLS: >-
+        [{"url": "http://${PUBLIC_HOST:-localhost}:8000/openapi/v1.1.json", "name": "v1.1 (current)"},
+         {"url": "http://${PUBLIC_HOST:-localhost}:8000/openapi/v1.0.json", "name": "v1.0 (frozen at the milestone)"}]
+      URLS_PRIMARY_NAME: v1.1 (current)
+      PERSIST_AUTHORIZATION: "true"
+      TRY_IT_OUT_ENABLED: "true"
+    ports:
+      - "8081:8080"
+    restart: unless-stopped
+
   demo:
     <<: *dibs-image
     command: ["python", "demo/app.py"]
@@ -140,8 +158,9 @@ services:
       IDP_PRIVATE_KEY_FILE: /run/secrets/idp/idp_private.pem
       IDP_ISSUER: https://id.dibs.example
       JWT_AUDIENCE: https://api.dibs.example
-      API_PUBLIC_URL: http://localhost:8000
-      MOCKSTRIPE_PUBLIC_URL: http://localhost:8090
+      API_PUBLIC_URL: http://${PUBLIC_HOST:-localhost}:8000
+      MOCKSTRIPE_PUBLIC_URL: http://${PUBLIC_HOST:-localhost}:8090
+      DOCS_PUBLIC_URL: http://${PUBLIC_HOST:-localhost}:8081
     volumes:
       - idp-secrets:/run/secrets/idp:ro
     ports:

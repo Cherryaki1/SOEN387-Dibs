@@ -11,7 +11,7 @@ from werkzeug.exceptions import HTTPException
 
 from .. import logs
 from ..service.ports import StorageUnavailable
-from . import routes
+from . import docs, routes
 from .contract import MAX_BODY_BYTES
 from .errors import ApiError
 
@@ -67,6 +67,7 @@ def create_app(container):
     app.config["MAX_CONTENT_LENGTH"] = MAX_BODY_BYTES
     app.json.sort_keys = False
     app.register_blueprint(routes.bp)
+    app.register_blueprint(docs.bp)
 
     @app.before_request
     def start_request():

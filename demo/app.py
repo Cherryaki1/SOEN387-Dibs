@@ -33,6 +33,7 @@ AUDIENCE = setting("JWT_AUDIENCE", "https://api.dibs.example")
 CONFIG = {
     "api": setting("API_PUBLIC_URL", "http://localhost:8000"),
     "provider": setting("MOCKSTRIPE_PUBLIC_URL", "http://localhost:8090"),
+    "docs": setting("DOCS_PUBLIC_URL", "http://localhost:8081"),
     "garages": ["grg_12", "grg_race", "grg_ev"],
 }
 GARAGE = re.compile(r"^grg_[A-Za-z0-9]{1,32}$")

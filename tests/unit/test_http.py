@@ -360,3 +360,25 @@ def test_each_kiosk_has_its_own_budget(limited_client, token):
 def test_rejected_tokens_are_401_before_any_budget_is_spent(limited_client):
     res = limited_client.get(f"/v1/garages/{GARAGE}/availability", headers=auth("not.a.token"))
     assert res.status_code == 401 and "X-RateLimit-Limit" not in res.headers
+
+
+# --- the contracts, served for the Swagger UI container ---------------------------------------------------
+
+
+@pytest.mark.parametrize("version,expected", [("v1.1", "1.1.0"), ("v1.0", "1.0.0")])
+def test_served_contract_points_try_it_out_at_this_server(client, version, expected):
+    spec = client.get(f"/openapi/{version}.json", base_url="http://203.0.113.7:8000").get_json()
+    assert spec["info"]["version"] == expected
+    assert spec["servers"] == [{"url": "http://203.0.113.7:8000", "description": "This server"}]
+
+
+def test_served_contract_paths_match_the_files_and_v1_1_only_grows(client):
+    v10 = client.get("/openapi/v1.0.json").get_json()
+    v11 = client.get("/openapi/v1.1.json").get_json()
+    assert set(v10["paths"]) <= set(v11["paths"]), "v1.1 must keep every v1.0 path"
+    assert "/v1/assignments/{assignmentId}/payment" in v11["paths"]
+
+
+def test_unknown_contract_version_is_404_in_the_error_model(client):
+    res = client.get("/openapi/v9.json")
+    assert res.status_code == 404 and res.get_json()["error"] == "NOT_FOUND"

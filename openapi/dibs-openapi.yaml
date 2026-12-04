@@ -2,17 +2,15 @@ openapi: 3.1.0
 info:
   title: Dibs
   version: 1.1.0
-  description: >
+  description: |
     Dibs assigns and reserves one exact, numbered parking spot to every vehicle
     that enters a gated garage. It is called by the garage's entry and exit
     kiosks, by the driver's phone (holding the ticket printed at entry), and by
     operator dashboards.
 
-
     **Contract-first.** This document is the source of truth. The service is one
     attempt to satisfy it, and the conformance suites in `conformance/` judge
     that attempt without reading the service's code.
-
 
     **Versioning.** The major version is in the path (`/v1/`). A breaking change
     would become `/v2/`; `/v1/` only ever grows. v1.1 is a backward-compatible
@@ -21,68 +19,55 @@ info:
     fields, one new assignment status (`RELEASED_UNPAID`) and new error codes.
     Nothing that v1.0 described was removed, renamed or tightened.
 
-
     **Evolution policy.** Request bodies are strict (`additionalProperties:
     false`): an unknown field is a client bug and is rejected with 422.
     Response bodies are evolvable: clients MUST ignore fields they do not know,
     MUST tolerate status values not listed in this version, and MUST treat an
     unrecognized error code as non-retryable.
 
-
-    **Error model.** Every error response is an `Error` object whose `error`
-    field is a stable, machine-readable code (never prose). The status code
-    routes coarsely (4xx: fix the request, 5xx: the service failed, retry with
-    the same Idempotency-Key). The catalog, with retryability:
-
-
-    | code | status | retryable | meaning |
-
-    |---|---|---|---|
-
-    | MALFORMED_REQUEST | 400 | no | the body is not valid JSON |
-
-    | SIGNATURE_INVALID | 400 | no | a webhook's signature is missing, stale or wrong |
-
-    | UNAUTHENTICATED | 401 | no (get a valid token) | the ticket or token is missing, expired or invalid |
-
-    | FORBIDDEN | 403 | no | the token is valid but may not do this (scope, or another garage) |
-
-    | NOT_FOUND | 404 | no | no such resource, or the ticket does not match it |
-
-    | METHOD_NOT_ALLOWED | 405 | no | the path exists but not with this method |
-
-    | GARAGE_FULL | 409 | no (same key replays it; retry later with a new key) | no free spot at all |
-
-    | NO_MATCHING_SPOT | 409 | no (as above) | spots are free, but none match the driver's needs |
-
-    | INVALID_STATE | 409 | no | the action does not fit the assignment's current state |
-
-    | REASSIGN_LIMIT_REACHED | 409 | no | this visit has used all its reassignments |
-
-    | NOT_PAID | 409 | no | the ticket was scanned at the exit before payment |
-
-    | TICKET_ALREADY_USED | 409 | no | the ticket already opened the exit gate |
-
-    | PAYLOAD_TOO_LARGE | 413 | no | the body is larger than 16 KiB |
-
-    | VALIDATION_FAILED | 422 | no | the body or a parameter violates its schema |
-
-    | IDEMPOTENCY_KEY_REQUIRED | 422 | no | the Idempotency-Key header is missing or malformed |
-
-    | IDEMPOTENCY_KEY_REUSE | 422 | no (a client bug: investigate) | the same key was sent with a different request |
-
-    | RATE_LIMITED | 429 | yes, after Retry-After | too many requests for this kiosk or visit |
-
-    | INTERNAL_ERROR | 500 | yes, with the same Idempotency-Key | the service failed |
-
-    | CONCURRENCY_CONFLICT | 503 | yes, with the same Idempotency-Key | the request lost a race and could not be completed |
-
-    | SERVICE_UNAVAILABLE | 503 | yes, after Retry-After | a dependency (the database) is unreachable |
-
-
     **Correlation.** Every response carries `X-Request-Id`. A caller may send
     its own `X-Request-Id` (8-64 characters of `[A-Za-z0-9._-]`) to have it
     used in the service's logs; otherwise the service generates one.
+
+    ## Error model
+
+    Every error response is an `Error` object, `{"error": CODE, "message": ..., "requestId": ...}`.
+    The `error` code is stable and machine-readable (never prose); `message` is for humans and may change.
+    The status routes coarsely, the code routes finely. The catalog, grouped by what the client should do:
+
+    ### Fix the request: do not retry it as is
+
+    **Who is calling**
+
+    - **401** `UNAUTHENTICATED`: the ticket or token is missing, expired or invalid. Get a valid one.
+    - **403** `FORBIDDEN`: the token is valid but may not do this (scope, or another garage).
+    - **404** `NOT_FOUND`: no such resource, or the ticket does not match it.
+
+    **The request itself**
+
+    - **400** `MALFORMED_REQUEST`: the body is not valid JSON.
+    - **400** `SIGNATURE_INVALID`: a webhook's signature is missing, stale or wrong.
+    - **405** `METHOD_NOT_ALLOWED`: the path exists, but not with this method.
+    - **413** `PAYLOAD_TOO_LARGE`: the body is larger than 16 KiB.
+    - **422** `VALIDATION_FAILED`: the body or a parameter violates its schema.
+    - **422** `IDEMPOTENCY_KEY_REQUIRED`: the Idempotency-Key header is missing or malformed.
+    - **422** `IDEMPOTENCY_KEY_REUSE`: the same key was sent with a different request. A client bug: investigate.
+
+    **The parking rules**
+
+    - **409** `GARAGE_FULL`: no free spot at all. The same key replays this answer; to try again later, use a new key.
+    - **409** `NO_MATCHING_SPOT`: spots are free, but none match the driver's needs. Same as above.
+    - **409** `INVALID_STATE`: the action does not fit the assignment's current state.
+    - **409** `REASSIGN_LIMIT_REACHED`: this visit has used all its reassignments.
+    - **409** `NOT_PAID`: the ticket was scanned at the exit before payment.
+    - **409** `TICKET_ALREADY_USED`: the ticket already opened the exit gate.
+
+    ### Retry
+
+    - **429** `RATE_LIMITED`: too many requests for this kiosk or visit. Retry after `Retry-After`.
+    - **500** `INTERNAL_ERROR`: the service failed. Retry with the same Idempotency-Key.
+    - **503** `CONCURRENCY_CONFLICT`: the request lost a race and could not be completed. Retry with the same Idempotency-Key.
+    - **503** `SERVICE_UNAVAILABLE`: a dependency (the database) is unreachable. Retry after `Retry-After`.
   contact:
     name: Dibs (SOEN 387 project)
 servers:

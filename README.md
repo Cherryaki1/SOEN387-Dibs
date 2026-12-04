@@ -36,16 +36,18 @@ migrates the database and seeds a demo garage, `grg_12`.
 | | |
 |---|---|
 | Pay | test card `4242 4242 4242 4242` (declined: `4000 0000 0000 0002`) |
+| API docs (Swagger, v1.0 and v1.1) | http://localhost:8081 |
 | Break the payment provider | http://localhost:8090/_admin |
 | Reset the data | `docker compose run --rm tools python -m dibs.data.seed reset` |
 | Stop | `docker compose down` (add `-v` to delete the database and keys) |
 | Real Stripe test mode | copy `.env.example` to `.env` and fill in the `STRIPE_*` values |
+| Run it on a server | `PUBLIC_HOST=<server IP> docker compose up -d --build`, then open `http://<server IP>:8080` (ports 8000, 8080, 8081, 8090) |
 
 ## Test it
 
 ```bash
-# Unit tests (no database needed)
-python -m venv .venv && .venv/bin/pip install -r requirements-dev.txt && .venv/bin/python -m pytest
+# Unit tests (no database needed; runs in the tools container, so any host Python works)
+docker compose run --rm tools pytest
 
 # Against the running stack
 docker compose run --rm tools python tests/concurrency/race.py spots   # 200 cars, 50 spots: never oversold

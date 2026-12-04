@@ -156,5 +156,6 @@ const DEVICES = [
 function renderDeviceNav(active, target = "devnav") {
   el(target).innerHTML = DEVICES.map(([key, href, name]) =>
     `<a href="${href}"${key === active ? ' class="active" aria-current="page"' : ""}>${name}</a>`).join("") +
-    `<a href="${esc(CFG.provider)}/_admin" target="_blank" rel="noopener" title="The payment provider's controls">Payment ↗</a>`;
+    `<a href="${esc(CFG.provider)}/_admin" target="_blank" rel="noopener" title="The payment provider's controls">Payment ↗</a>` +
+    `<a href="${esc(CFG.docs)}" target="_blank" rel="noopener" title="Swagger UI for the v1.0 and v1.1 contracts">API docs ↗</a>`;
 }
