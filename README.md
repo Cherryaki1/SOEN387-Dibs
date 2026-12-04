@@ -6,6 +6,8 @@ Dibs reserves one exact, numbered parking spot for every car entering a gated ga
 Level 2"), so nobody circles for a spot and two drivers are never sent to the same one. It is a back-end
 service called by the garage's entry and exit kiosks, by drivers' phones and by the operator's app.
 
+**Live demo:** http://178.128.70.21:8080 (Dibs Control and the devices) · API docs: http://178.128.70.21:8081 (Swagger, v1.1 and v1.0)
+
 **Stack:** Python 3.12 · Flask · PostgreSQL 16 · SQLAlchemy Core + psycopg 3 · PyJWT (RS256) · jsonschema ·
 pytest · Docker Compose · Stripe Checkout (a Stripe-compatible mock by default).
 
