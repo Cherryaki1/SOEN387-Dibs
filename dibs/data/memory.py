@@ -25,7 +25,7 @@ class MemoryState:
     assignments: dict = field(default_factory=dict)
     payments: dict = field(default_factory=dict)
     outbox: dict = field(default_factory=dict)  # task id -> dict, like an outbox_tasks row
-    idempotency: dict = field(default_factory=dict)  # key -> {"fingerprint", "outcome"}
+    idempotency: dict = field(default_factory=dict)  # key -> {"fingerprint", "outcome", "created_at"}
 
 
 class MemoryDatabase:
@@ -51,7 +51,7 @@ class MemoryUnitOfWork(UnitOfWork):
         self.assignments = _Assignments(self.work)
         self.payments = _Payments(self.work)
         self.outbox = _Outbox(self.work, self.db)
-        self.idempotency = _Idempotency(self.work)
+        self.idempotency = _Idempotency(self.work, self.db)
         return self
 
     def __exit__(self, exc_type, exc, tb):
@@ -198,15 +198,22 @@ class _Outbox:
 
 
 class _Idempotency:
-    def __init__(self, s):
-        self.s = s
+    def __init__(self, s, db):
+        self.s, self.db = s, db
 
     def claim(self, key, fingerprint):
         record = self.s.idempotency.get(key)
         if record is None:
-            self.s.idempotency[key] = {"fingerprint": fingerprint, "outcome": None}
+            now = self.db.clock() if self.db.clock else None
+            self.s.idempotency[key] = {"fingerprint": fingerprint, "outcome": None, "created_at": now}
             return None
         return StoredAttempt(record["fingerprint"], copy.deepcopy(record["outcome"]))
 
     def record(self, key, outcome_record):
         self.s.idempotency[key]["outcome"] = copy.deepcopy(outcome_record)
+
+    def purge_older_than(self, cutoff):
+        old = [k for k, r in self.s.idempotency.items() if r["created_at"] and r["created_at"] < cutoff]
+        for k in old:
+            del self.s.idempotency[k]
+        return len(old)

@@ -98,6 +98,7 @@ class IdempotencyStore:
         waited for, so the answer is never "in progress"."""
 
     def record(self, key, outcome_record): ...
+    def purge_older_than(self, cutoff): ...  # -> number of records removed (retention)
 
 
 @dataclass(frozen=True)

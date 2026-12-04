@@ -9,6 +9,7 @@ import pytest
 
 from dibs.config import Settings
 from dibs.data.memory import MemoryDatabase
+from dibs.data.rate_limits import MemoryRateLimiter, NoRateLimiter
 from dibs.domain.model import Garage, Spot, Tariff
 from dibs.interface.app import create_app
 from dibs.interface.auth import JwtTicketIssuer, TokenVerifier
@@ -129,10 +130,23 @@ def settings():
                     cors_origins=("http://localhost:8080",))
 
 
-@pytest.fixture
-def client(services, verifier, settings):
-    container = Container(settings, services, verifier, Contract(ROOT / "openapi" / "dibs-openapi.yaml"))
+def make_client(services, verifier, settings, clock, rate_limiter):
+    container = Container(settings, services, verifier, Contract(ROOT / "openapi" / "dibs-openapi.yaml"),
+                          rate_limiter, clock=clock)
     return create_app(container).test_client()
+
+
+@pytest.fixture
+def client(services, verifier, settings, clock):
+    return make_client(services, verifier, settings, clock, NoRateLimiter())
+
+
+@pytest.fixture
+def limited_client(services, verifier, clock):
+    """Tiny budgets, counted in memory: 3 requests per minute per visit, 5 per kiosk."""
+    tight = Settings(database_url="memory://", stripe_webhook_secret="whsec_test_secret",
+                     rate_limit_ticket_per_min=3, rate_limit_kiosk_per_min=5, rate_limit_operator_per_min=5)
+    return make_client(services, verifier, tight, clock, MemoryRateLimiter())
 
 
 @pytest.fixture

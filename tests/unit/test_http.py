@@ -314,3 +314,49 @@ def test_cors_headers_only_for_the_allowed_front_end(client):
     evil = client.get("/health/live", headers={"Origin": "https://evil.example"})
     assert ok.headers["Access-Control-Allow-Origin"] == "http://localhost:8080"
     assert "Access-Control-Allow-Origin" not in evil.headers
+
+
+# --- stability: per-caller rate limits (3 per visit, 5 per kiosk in limited_client) ---------------------------
+
+def test_a_visit_over_its_budget_gets_429_with_retry_after(limited_client, token):
+    mine = create(limited_client, token, "key-rate-01").get_json()
+    me = auth(mine["ticket"])
+    url = f"/v1/assignments/{mine['id']}"
+    remaining = [limited_client.get(url, headers=me).headers["X-RateLimit-Remaining"] for _ in range(3)]
+    assert remaining == ["2", "1", "0"]
+    res = limited_client.get(url, headers=me)
+    assert res.status_code == 429 and res.get_json()["error"] == "RATE_LIMITED"
+    assert int(res.headers["Retry-After"]) >= 1 and res.headers["X-RateLimit-Limit"] == "3"
+
+
+def test_the_budget_comes_back_in_the_next_window(limited_client, token, clock):
+    mine = create(limited_client, token, "key-rate-02").get_json()
+    me = auth(mine["ticket"])
+    for _ in range(3):
+        limited_client.get(f"/v1/assignments/{mine['id']}", headers=me)
+    assert limited_client.get(f"/v1/assignments/{mine['id']}", headers=me).status_code == 429
+    clock.advance(minutes=1)
+    assert limited_client.get(f"/v1/assignments/{mine['id']}", headers=me).status_code == 200
+
+
+def test_reassigning_does_not_buy_a_fresh_budget(limited_client, token):
+    first = create(limited_client, token, "key-rate-03").get_json()
+    me = auth(first["ticket"])
+    limited_client.get(f"/v1/assignments/{first['id']}", headers=me)
+    limited_client.get(f"/v1/assignments/{first['id']}", headers=me)
+    new = limited_client.post(f"/v1/assignments/{first['id']}/reassign", json={},
+                              headers={**me, "Idempotency-Key": "key-rate-04"}).get_json()  # 3rd of 3
+    res = limited_client.get(f"/v1/assignments/{new['id']}", headers=auth(new["ticket"]))
+    assert res.status_code == 429, "the new ticket shares its visit's budget"
+
+
+def test_each_kiosk_has_its_own_budget(limited_client, token):
+    lane1, lane2 = auth(token("entry-kiosk", client="lane-1")), auth(token("entry-kiosk", client="lane-2"))
+    url = f"/v1/garages/{GARAGE}/availability"
+    assert [limited_client.get(url, headers=lane1).status_code for _ in range(6)] == [200] * 5 + [429]
+    assert limited_client.get(url, headers=lane2).status_code == 200
+
+
+def test_rejected_tokens_are_401_before_any_budget_is_spent(limited_client):
+    res = limited_client.get(f"/v1/garages/{GARAGE}/availability", headers=auth("not.a.token"))
+    assert res.status_code == 401 and "X-RateLimit-Limit" not in res.headers

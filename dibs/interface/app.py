@@ -22,9 +22,18 @@ HTTP_CODES = {400: "MALFORMED_REQUEST", 404: "NOT_FOUND", 405: "METHOD_NOT_ALLOW
 CORS_HEADERS = {
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
     "Access-Control-Allow-Headers": "Authorization, Content-Type, Idempotency-Key, X-Request-Id",
-    "Access-Control-Expose-Headers": "X-Request-Id, Idempotency-Replayed, Location, Retry-After",
+    "Access-Control-Expose-Headers": "X-Request-Id, Idempotency-Replayed, Location, Retry-After, "
+                                     "X-RateLimit-Limit, X-RateLimit-Remaining",
     "Access-Control-Max-Age": "600",
 }
+
+
+def _add_rate_limit_headers(response):
+    """Tell a rate-limited caller how much of its budget is left (set by enforce_rate_limit)."""
+    decision = g.get("rate_limit")
+    if decision is not None and "X-RateLimit-Limit" not in response.headers:
+        response.headers["X-RateLimit-Limit"] = str(decision.limit)
+        response.headers["X-RateLimit-Remaining"] = str(decision.remaining)
 
 
 def _add_cors_headers(response, allowed_origins):
@@ -69,6 +78,7 @@ def create_app(container):
     @app.after_request
     def finish_request(response):
         response.headers["X-Request-Id"] = g.get("request_id", "")
+        _add_rate_limit_headers(response)
         _add_cors_headers(response, container.settings.cors_origins)
         # TEMPORARY: compose's health check calls /health/ready every 5 s and
         # buries the real traffic. Delete these two lines after the milestone to log them again.

@@ -9,6 +9,7 @@ from dataclasses import dataclass
 
 from .data.db import engine_for
 from .data.migrate import current_version, latest_available
+from .data.rate_limits import SqlRateLimiter
 from .data.sql import SqlUnitOfWork
 from .integration.stripe import StripeGateway
 from .interface.auth import JwtTicketIssuer, TokenVerifier
@@ -31,12 +32,15 @@ class Services:
 class Container:
     """Everything the interface layer needs, built once at startup."""
 
-    def __init__(self, settings, services, verifier, contract, readiness_problems=lambda: []):
+    def __init__(self, settings, services, verifier, contract, rate_limiter,
+                 readiness_problems=lambda: [], clock=utc_now):
         self.settings = settings
         self.services = services
         self.verifier = verifier
         self.contract = contract
+        self.rate_limiter = rate_limiter
         self.readiness_problems = readiness_problems
+        self.clock = clock
 
 
 def service_settings(settings):
@@ -87,4 +91,5 @@ def build_api(settings):
 
     if settings.spot_locking != "pessimistic":
         log.warning("SPOT LOCKING DISABLED - demonstration mode, the race is NOT prevented")
-    return Container(settings, services, verifier, Contract(settings.contract_path), readiness_problems)
+    return Container(settings, services, verifier, Contract(settings.contract_path),
+                     SqlRateLimiter(engine), readiness_problems)

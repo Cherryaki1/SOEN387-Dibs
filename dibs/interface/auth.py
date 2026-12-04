@@ -115,7 +115,7 @@ def bearer_token():
 
 
 def authenticated(fn):
-    """Who are you? 401 if we cannot tell."""
+    """Who are you? 401 if we cannot tell. Then: are you within your rate limit?"""
 
     @wraps(fn)
     def wrapper(*args, **kwargs):
@@ -128,9 +128,32 @@ def authenticated(fn):
         except InvalidToken as err:
             log.warning("token rejected", extra={"reason": str(err)})
             raise ApiError("UNAUTHENTICATED", "The ticket or token is missing, expired or invalid.") from None
+        enforce_rate_limit(container, g.caller)
         return fn(*args, **kwargs)
 
     return wrapper
+
+
+def enforce_rate_limit(container, caller):
+    """Each kiosk, operator and visit gets a fixed number of requests per minute.
+    A visit keeps one budget across its reassignments, so spamming "my spot is
+    taken" cannot buy fresh quota with each new ticket."""
+    settings = container.settings
+    if caller.kind == "ticket":
+        bucket, limit = f"visit:{caller.visit_id or caller.assignment_id}", settings.rate_limit_ticket_per_min
+    elif caller.kind == "kiosk":
+        bucket, limit = f"{caller.subject}@{caller.garage_id}", settings.rate_limit_kiosk_per_min
+    else:
+        bucket, limit = f"{caller.subject}@{caller.garage_id}", settings.rate_limit_operator_per_min
+    decision = container.rate_limiter.hit(bucket, limit, container.clock())
+    g.rate_limit = decision
+    if not decision.allowed:
+        log.warning("rate limited", extra={"bucket": bucket, "limit": limit})
+        raise ApiError("RATE_LIMITED", "Too many requests; retry after the Retry-After delay.", headers={
+            "Retry-After": str(decision.retry_after_seconds),
+            "X-RateLimit-Limit": str(decision.limit),
+            "X-RateLimit-Remaining": "0",
+        })
 
 
 def require_scope(*allowed):

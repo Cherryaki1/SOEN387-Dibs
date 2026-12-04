@@ -317,3 +317,7 @@ class SqlIdempotencyStore:
     def record(self, key, outcome_record):
         self.conn.execute(text("UPDATE idempotency_keys SET outcome = :o WHERE key = :k"),
                           {"k": key, "o": json.dumps(outcome_record)})
+
+    def purge_older_than(self, cutoff):
+        return self.conn.execute(text("DELETE FROM idempotency_keys WHERE created_at < :c"),
+                                 {"c": cutoff}).rowcount

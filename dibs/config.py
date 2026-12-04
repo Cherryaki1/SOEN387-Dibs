@@ -66,6 +66,11 @@ class Settings:
     payment_give_up_seconds: int = 60  # then the driver is sent to the attendant
     reconcile_after_seconds: int = 120  # ask the provider if no webhook came by then
 
+    # Stability: requests per minute per caller.
+    rate_limit_kiosk_per_min: int = 120
+    rate_limit_ticket_per_min: int = 60  # per visit, shared across its reassignments
+    rate_limit_operator_per_min: int = 300
+
     # Concurrency. "none" only exists to reproduce the race for the demo.
     spot_locking: str = "pessimistic"
     demo_race_delay_ms: int = 0
@@ -98,6 +103,9 @@ class Settings:
             payment_cancel_url=_get("PAYMENT_CANCEL_URL", cls.payment_cancel_url),
             payment_give_up_seconds=_int("PAYMENT_GIVE_UP_SECONDS", 60),
             reconcile_after_seconds=_int("RECONCILE_AFTER_SECONDS", 120),
+            rate_limit_kiosk_per_min=_int("RATE_LIMIT_KIOSK_PER_MIN", 120),
+            rate_limit_ticket_per_min=_int("RATE_LIMIT_TICKET_PER_MIN", 60),
+            rate_limit_operator_per_min=_int("RATE_LIMIT_OPERATOR_PER_MIN", 300),
             spot_locking=_get("SPOT_LOCKING", "pessimistic"),
             demo_race_delay_ms=_int("DEMO_RACE_DELAY_MS", 0),
             cors_origins=tuple(o.strip() for o in _get("CORS_ORIGINS", "").split(",") if o.strip()),

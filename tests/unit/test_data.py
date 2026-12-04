@@ -98,3 +98,29 @@ def test_reconcile_finds_only_old_open_checkouts(db):
     with db.unit_of_work() as uow:
         found = uow.payments.needing_reconcile(T0 + timedelta(minutes=2), T0 + timedelta(minutes=2), 10)
         assert [p.id for p in found] == ["pay_old"]
+
+
+# --- retention: what the worker's sweep removes -------------------------------------------------------
+
+def test_idempotency_records_are_purged_after_their_retention(db):
+    with db.unit_of_work() as uow:
+        assert uow.idempotency.claim("key-old-0001", "f") is None
+    with db.unit_of_work() as uow:
+        assert uow.idempotency.purge_older_than(T0) == 0  # created exactly at T0: kept
+        assert uow.idempotency.purge_older_than(T0 + timedelta(hours=49)) == 1
+    with db.unit_of_work() as uow:
+        assert uow.idempotency.claim("key-old-0001", "g") is None, "the key is free again"
+
+
+def test_the_worker_sweep_purges_keys_and_old_rate_windows(db):
+    from dibs.data.rate_limits import MemoryRateLimiter
+    from dibs.worker import sweep
+
+    limiter = MemoryRateLimiter()
+    limiter.hit("visit:asg_1", 10, T0)
+    with db.unit_of_work() as uow:
+        uow.idempotency.claim("key-old-0002", "f")
+    sweep(db.unit_of_work, limiter, T0 + timedelta(hours=49))
+    assert limiter.hits == {}
+    with db.unit_of_work() as uow:
+        assert uow.idempotency.claim("key-old-0002", "x") is None

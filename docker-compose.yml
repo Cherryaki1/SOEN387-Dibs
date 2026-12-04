@@ -75,6 +75,9 @@ services:
       TICKET_PRIVATE_KEY_FILE: /run/secrets/dibs/ticket_private.pem
       TICKET_PUBLIC_KEY_FILE: /run/secrets/dibs/ticket_public.pem
       CORS_ORIGINS: http://localhost:8080
+      RATE_LIMIT_KIOSK_PER_MIN: ${RATE_LIMIT_KIOSK_PER_MIN:-120}
+      RATE_LIMIT_TICKET_PER_MIN: ${RATE_LIMIT_TICKET_PER_MIN:-60}
+      RATE_LIMIT_OPERATOR_PER_MIN: ${RATE_LIMIT_OPERATOR_PER_MIN:-300}
       SPOT_LOCKING: ${SPOT_LOCKING:-pessimistic}
       DEMO_RACE_DELAY_MS: ${DEMO_RACE_DELAY_MS:-0}
     volumes:
