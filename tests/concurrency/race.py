@@ -4,6 +4,7 @@ The spot proofs promised in the proposal, plus the double click:
 
     python tests/concurrency/race.py spots         200 cars, 50 free spots
     python tests/concurrency/race.py chargers      20 EVs, 3 free chargers
+    python tests/concurrency/race.py payments      10 "Pay" taps on one ticket
     python tests/concurrency/race.py double-click  8 identical requests, one Idempotency-Key
 
 Run inside the stack:  docker compose run --rm tools python tests/concurrency/race.py spots
@@ -141,6 +142,29 @@ def race_for_spots(garage, cars, needs, expect_won, expect_lost_code):
          if needs.get("evCharger") else []))
 
 
+def race_payments():
+    engine = database()
+    garage = "grg_race"
+    reset_garage(engine, garage)
+    status, ticket, _ = post(f"/v1/garages/{garage}/assignments", token("entry-kiosk", garage, "lane-0"),
+                             {}, "race-" + uuid.uuid4().hex)
+    assert status == 201, ticket
+    print(f"10 taps on 'Pay' at the same instant for ticket {ticket['id']}")
+    jobs = [lambda: post(f"/v1/assignments/{ticket['id']}/payment", ticket["ticket"]) for _ in range(10)]
+    results, seconds = all_at_once(jobs)
+    summarize(results)
+    ids = {b["id"] for s, b, _ in results if s in (200, 202)}
+    with engine.connect() as conn:
+        rows = conn.execute(text("SELECT count(*) FROM payments WHERE assignment_id = :a"),
+                            {"a": ticket["id"]}).scalar_one()
+    print(f"  ({seconds:.2f} s)")
+    return verdict([
+        (all(s in (200, 202) for s, _, _ in results), "every tap was answered with the payment"),
+        (len(ids) == 1, f"all 10 answers name the same payment: {sorted(ids)}"),
+        (rows == 1, f"exactly one payment row exists in the database: {rows}"),
+    ])
+
+
 def race_double_click():
     engine = database()
     garage = "grg_race"
@@ -167,6 +191,8 @@ if __name__ == "__main__":
         sys.exit(race_for_spots("grg_race", 200, {}, 50, "GARAGE_FULL"))
     if which == "chargers":
         sys.exit(race_for_spots("grg_ev", 20, {"evCharger": True}, 3, "NO_MATCHING_SPOT"))
+    if which == "payments":
+        sys.exit(race_payments())
     if which == "double-click":
         sys.exit(race_double_click())
     sys.exit(__doc__)

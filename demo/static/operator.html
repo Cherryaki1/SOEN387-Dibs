@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dibs operator</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/config.js"></script>
+  <script src="/app.js"></script>
+</head>
+<body>
+<header>
+  <strong>Dibs</strong>
+  <nav>
+    <a href="/">Home</a>
+    <a href="/entry.html">Entry kiosk</a>
+    <a href="/driver.html">Driver phone</a>
+    <a href="/exit.html">Exit kiosk</a>
+    <a href="/operator.html" aria-current="page">Operator</a>
+  </nav>
+</header>
+<main>
+  <div class="panel">
+    <h1>Operator dashboard</h1>
+    <p><label>Garage <select id="garage"></select></label> <button id="refresh">Refresh</button>
+      <a id="provider" href="#">Payment provider controls</a></p>
+    <div id="result"></div>
+  </div>
+
+  <div class="panel">
+    <h2>Availability</h2>
+    <div class="table-wrap"><table id="availability"></table></div>
+  </div>
+
+  <div class="panel">
+    <h2>Assignments</h2>
+    <p><label>Status <select id="status">
+      <option value="">all</option><option>ASSIGNED</option><option>PAYING</option><option>PAID</option>
+      <option>RELEASED_UNPAID</option><option>EXITED</option><option>REASSIGNED</option></select></label></p>
+    <div class="table-wrap"><table id="assignments"></table></div>
+  </div>
+
+  <div class="panel">
+    <h2>Spots out of service</h2>
+    <p class="hint">Spots drivers reported as taken. Check them, then put them back into service.</p>
+    <div class="table-wrap"><table id="spots"></table></div>
+  </div>
+</main>
+<script>
+  garageOptions("garage");
+  el("provider").href = CFG.provider + "/_admin";
+  const token = () => getToken("operator", el("garage").value, "attendant-1");
+
+  async function refresh() {
+    const g = el("garage").value, t = await token();
+    const [avail, list, spots] = await Promise.all([
+      api("GET", `/v1/garages/${g}/availability`, { token: t }),
+      api("GET", `/v1/garages/${g}/assignments?limit=30` + (el("status").value ? `&status=${el("status").value}` : ""), { token: t }),
+      api("GET", `/v1/garages/${g}/spots`, { token: t }),
+    ]);
+    if (!avail.ok) { message("result", "err", errorHtml(avail)); return; }
+    const row = (name, c) => `<tr><td>${name}</td><td>${c.free}</td><td>${c.held}</td><td>${c.parked ?? "-"}</td>
+      <td>${c.outOfService}</td><td>${c.freeEvCharger}</td><td>${c.freeAccessible}</td><td>${c.total}</td></tr>`;
+    el("availability").innerHTML = `<tr><th>Level / zone</th><th>Free</th><th>Held</th><th>Parked</th><th>Out of service</th>
+      <th>Free EV</th><th>Free accessible</th><th>Total</th></tr>` +
+      avail.data.levels.flatMap((l) => l.zones.map((z) => row(`Level ${l.level}, zone ${esc(z.zone)}`, z))).join("") +
+      row("<strong>All</strong>", avail.data.totals);
+
+    el("assignments").innerHTML = `<tr><th>Assignment</th><th>Spot</th><th>Status</th><th>Entered</th><th></th></tr>` +
+      list.data.assignments.map((a) => `<tr><td class="mono">${esc(a.id)}</td><td>${esc(a.spot.label)} (L${a.spot.level})</td>
+        <td>${esc(a.status)}</td><td>${esc(when(a.enteredAt))}</td>
+        <td>${["ASSIGNED", "PAYING", "PAID"].includes(a.status)
+          ? `<button data-release="${esc(a.id)}">Let the car out (attendant)</button>` : ""}</td></tr>`).join("");
+
+    const flagged = spots.data.spots.filter((s) => !s.inService);
+    el("spots").innerHTML = flagged.length
+      ? `<tr><th>Spot</th><th>Level</th><th></th></tr>` + flagged.map((s) => `<tr><td>${esc(s.label)}</td><td>${s.level}</td>
+          <td><button data-restore="${esc(s.id)}">Restore</button></td></tr>`).join("")
+      : `<tr><td>None.</td></tr>`;
+  }
+
+  document.addEventListener("click", async (event) => {
+    const release = event.target.dataset.release, restore = event.target.dataset.restore;
+    if (!release && !restore) return;
+    const g = el("garage").value, t = await token();
+    const res = release
+      ? await api("POST", `/v1/assignments/${release}/attendant-release`, { token: t })
+      : await api("POST", `/v1/garages/${g}/spots/${restore}/restore`, { token: t });
+    res.ok ? message("result", "ok", release ? `Released ${esc(release)}: ${esc(res.data.status)}. Gate open.`
+                                            : `Spot ${esc(res.data.label)} is back in service.`)
+           : message("result", "err", errorHtml(res));
+    refresh();
+  });
+
+  el("garage").onchange = refresh;
+  el("status").onchange = refresh;
+  el("refresh").onclick = refresh;
+  refresh();
+</script>
+</body>
+</html>

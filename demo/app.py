@@ -1,3 +1,13 @@
+"""The test front end (kiosk, driver phone, exit kiosk, operator dashboard) and the
+stand-in identity provider that mints kiosk and operator tokens.
+
+DEVELOPMENT ONLY. A real garage operator's identity provider authenticates each
+kiosk before issuing it a token; this one hands tokens to anyone, so that the
+demo pages and test scripts can play every role. It is the only process that
+holds the identity provider's private key - the Dibs API holds just the public
+key, so the API can verify these tokens but never mint them (Chapter 8).
+"""
+
 import json
 import os
 import re
@@ -7,7 +17,7 @@ from pathlib import Path
 from flask import Flask, jsonify, request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from dibs.tools import idp  # noqa: E402
+from dibs.tools import idp  # noqa: E402  (same image as the API)
 
 
 def setting(name, default=None):
@@ -22,6 +32,7 @@ IDP_ISSUER = setting("IDP_ISSUER", "https://id.dibs.example")
 AUDIENCE = setting("JWT_AUDIENCE", "https://api.dibs.example")
 CONFIG = {
     "api": setting("API_PUBLIC_URL", "http://localhost:8000"),
+    "provider": setting("MOCKSTRIPE_PUBLIC_URL", "http://localhost:8090"),
     "garages": ["grg_12", "grg_race", "grg_ev"],
 }
 GARAGE = re.compile(r"^grg_[A-Za-z0-9]{1,32}$")

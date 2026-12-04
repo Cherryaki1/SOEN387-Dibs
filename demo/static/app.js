@@ -1,5 +1,5 @@
-// Shared helpers for the Dibs test front end. These pages are only clients of the API
-// Every rule lives in the service, and these pages just show its answers
+// Shared helpers for the Dibs test front end. These pages are only clients of the
+// API: every rule lives in the service, and these pages just show its answers.
 const CFG = window.DIBS_CONFIG;
 
 const FRIENDLY = {
@@ -7,9 +7,12 @@ const FRIENDLY = {
   NO_MATCHING_SPOT: "No spot matches your needs right now (e.g. every EV charger is taken).",
   INVALID_STATE: "That is not possible in this ticket's current state.",
   REASSIGN_LIMIT_REACHED: "This visit has used all its reassignments. Please see the attendant.",
+  NOT_PAID: "Please pay before leaving.",
+  TICKET_ALREADY_USED: "This ticket has already been used to exit.",
   UNAUTHENTICATED: "The ticket or token is not valid.",
   FORBIDDEN: "This device is not allowed to do that here.",
   NOT_FOUND: "Not found, or the ticket does not match.",
+  RATE_LIMITED: "Too many requests. Please wait a moment.",
   IDEMPOTENCY_KEY_REUSE: "That retry did not match the original request.",
   SERVICE_UNAVAILABLE: "The service is temporarily unavailable.",
 };
@@ -85,6 +88,19 @@ function saveTicket(assignment) {
   tickets.unshift({ id: assignment.id, garage: assignment.garageId, label: assignment.spot.label,
                     level: assignment.spot.level, ticket: assignment.ticket });
   localStorage.setItem("dibs.tickets", JSON.stringify(tickets.slice(0, 20)));
+}
+
+// Reading a JWT's payload needs no key: it is signed, not encrypted (Chapter 8).
+function ticketClaims(ticket) {
+  try {
+    const part = ticket.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
+    return JSON.parse(atob(part + "===".slice((part.length + 3) % 4)));
+  } catch (e) { return null; }
+}
+
+function assignmentIdOf(ticket) {
+  const claims = ticketClaims(ticket);
+  return claims && claims.sub ? claims.sub.replace("assignment:", "") : null;
 }
 
 function garageOptions(selectId) {

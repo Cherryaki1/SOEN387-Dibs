@@ -1,3 +1,12 @@
+"""Conformance harness (Chapter 2, Listing 2.14).
+
+It reads the CONTRACT, calls the LIVE service, and validates what comes back.
+It never imports the service's code: it would judge an implementation in any
+language exactly as it judges this one. Every response is checked twice:
+its status must be documented for that operation, and its body must match the
+schema the contract gives for that status.
+"""
+
 import argparse
 import json
 import os
@@ -21,6 +30,7 @@ class Suite:
         parser = argparse.ArgumentParser(description=name)
         parser.add_argument("--base", default=os.environ.get("DIBS_API", "http://localhost:8000"))
         parser.add_argument("--idp", default=os.environ.get("DIBS_IDP", "http://localhost:8080"))
+        parser.add_argument("--provider", default=os.environ.get("DIBS_PROVIDER", "http://localhost:8090"))
         parser.add_argument("--garage", default="grg_conf")
         parser.add_argument("--contract", default=contract_path)
         self.args = parser.parse_args()

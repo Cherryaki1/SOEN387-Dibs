@@ -15,6 +15,8 @@
     <a href="/">Home</a>
     <a href="/entry.html">Entry kiosk</a>
     <a href="/driver.html" aria-current="page">Driver phone</a>
+    <a href="/exit.html">Exit kiosk</a>
+    <a href="/operator.html">Operator</a>
   </nav>
 </header>
 <main>
@@ -33,11 +35,20 @@
     <p>Status: <span class="status" id="status"></span></p>
     <dl class="kv" id="details"></dl>
     <div id="result"></div>
+    <button id="checkin">I parked here (check in)</button>
     <button id="taken">My spot is taken</button>
+    <button class="primary" id="pay">Pay</button>
+  </div>
+
+  <div class="panel" id="payment-panel" hidden>
+    <h2>Payment</h2>
+    <div id="payment"></div>
   </div>
 </main>
 <script>
   let current = null;   // the saved ticket {id, ticket, ...}
+  let polling = null;
+  let lastPaymentStatus = null;
 
   function choose() {
     ticketOptions("which");
@@ -48,7 +59,12 @@
     if (current) localStorage.setItem("dibs.current", current.id);
   }
 
+  // Whatever is in the box is sent, so a hand-edited (forged) ticket can be tried on any call.
   function sentTicket() { return el("ticket").value.trim(); }
+
+  function disableActions() {
+    for (const id of ["checkin", "taken", "pay"]) el(id).disabled = true;
+  }
 
   async function load() {
     if (!current) return;
@@ -58,7 +74,8 @@
       el("spot").textContent = "";
       el("status").textContent = "";
       el("details").innerHTML = "";
-      el("taken").disabled = true;
+      el("payment-panel").hidden = true;
+      disableActions();
       message("result", "err", errorHtml(res));
       return;
     }
@@ -70,23 +87,67 @@
       <dt>Assignment</dt><dd class="mono">${esc(a.id)}</dd>
       <dt>Entered</dt><dd>${esc(when(a.enteredAt))}</dd>
       <dt>Credit</dt><dd>${money(a.creditCents)} (from ${a.reassignCount} reassignment(s))</dd>
+      ${a.checkedInAt ? `<dt>Checked in</dt><dd>${esc(when(a.checkedInAt))}</dd>` : ""}
+      ${a.exitBy ? `<dt>Leave by</dt><dd><strong>${esc(when(a.exitBy))}</strong></dd>` : ""}
       ${a.replacedBy ? `<dt>Replaced by</dt><dd class="mono">${esc(a.replacedBy)}</dd>` : ""}`;
-    el("taken").disabled = a.status !== "ASSIGNED";
+    el("checkin").disabled = a.status !== "ASSIGNED" || !!a.checkedInAt;
+    el("taken").disabled = a.status !== "ASSIGNED" || !!a.checkedInAt;
+    el("pay").disabled = !["ASSIGNED", "PAYING", "RELEASED_UNPAID"].includes(a.status);
+    if (["PAYING", "PAID", "EXITED", "RELEASED_UNPAID"].includes(a.status)) loadPayment(false);
+    else el("payment-panel").hidden = true;
+  }
+
+  async function loadPayment(keepPolling) {
+    const res = await api("GET", `/v1/assignments/${current.id}/payment`, { token: sentTicket() });
+    clearTimeout(polling);
+    if (res.status === 429) {   // rate limited: wait, as the contract asks
+      polling = setTimeout(() => loadPayment(keepPolling), 2000);
+      return;
+    }
+    if (!res.ok) return;
+    const p = res.data;
+    if (lastPaymentStatus !== null && lastPaymentStatus !== p.status) load();
+    lastPaymentStatus = p.status;
+    el("payment-panel").hidden = false;
+    const lines = `<p>${money(p.amountCents)} for ${p.durationMinutes} min - payment <span class="mono">${esc(p.id)}</span>
+                   - status <strong>${esc(p.status)}</strong></p>`;
+    if (p.nextAction === "OPEN_CHECKOUT") {
+      el("payment").innerHTML = lines + `<div class="msg ok">Checkout ready. <a href="${esc(p.checkoutUrl)}">Open the payment page</a></div>`;
+    } else if (p.nextAction === "SEE_ATTENDANT") {
+      el("payment").innerHTML = lines + `<div class="msg warn">The payment provider cannot be reached. <strong>Please see the attendant.</strong> You can still pay later with this ticket.</div>`;
+    } else if (p.nextAction === "PAY_AGAIN") {
+      el("payment").innerHTML = lines + `<div class="msg warn">The checkout page expired. Tap Pay again.</div>`;
+    } else if (p.nextAction === "NONE") {
+      el("payment").innerHTML = lines + `<div class="msg ok">Paid. Scan your ticket at the exit.</div>`;
+    } else {
+      el("payment").innerHTML = lines + `<div class="msg">Preparing your checkout page...</div>`;
+    }
+    const waiting = p.nextAction === "WAIT" || (p.nextAction === "OPEN_CHECKOUT" && keepPolling);
+    if (waiting) polling = setTimeout(() => loadPayment(keepPolling), 2000);  // every 2 s, per the contract
   }
 
   el("which").onchange = () => {
     current = ticketById(el("which").value);
     el("ticket").value = current ? current.ticket : "";
     localStorage.setItem("dibs.current", current.id);
+    lastPaymentStatus = null;
     load();
   };
   el("refresh").onclick = load;
   el("forget").onclick = () => {
+    clearTimeout(polling);
     localStorage.removeItem("dibs.tickets");
     localStorage.removeItem("dibs.current");
     location.hash = "";
     el("view").hidden = true;
+    el("payment-panel").hidden = true;
     choose();
+  };
+
+  el("checkin").onclick = async () => {
+    const res = await api("POST", `/v1/assignments/${current.id}/check-in`, { token: sentTicket() });
+    await load();
+    res.ok ? message("result", "ok", "Checked in: the spot now counts as parked.") : message("result", "err", errorHtml(res));
   };
 
   el("taken").onclick = async () => {
@@ -100,8 +161,21 @@
       with ${money(res.data.creditCents)} credit. A new ticket replaced the old one.`);
   };
 
+  el("pay").onclick = async () => {
+    const res = await api("POST", `/v1/assignments/${current.id}/payment`, { token: sentTicket() });
+    if (!res.ok) { message("result", "err", errorHtml(res)); return; }
+    message("result", "ok", `Payment ${res.status === 202 ? "accepted (202): the checkout is prepared in the background" : "complete"}.`);
+    loadPayment(true);
+  };
+
   choose();
-  load();
+  const backFromCheckout = new URLSearchParams(location.search).get("paid");
+  load().then(() => {
+    if (backFromCheckout) {
+      message("result", "ok", "Back from the payment page: waiting for the confirmation...");
+      loadPayment(true);
+    }
+  });
 </script>
 </body>
 </html>

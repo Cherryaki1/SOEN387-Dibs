@@ -15,20 +15,31 @@
     <a href="/" aria-current="page">Home</a>
     <a href="/entry.html">Entry kiosk</a>
     <a href="/driver.html">Driver phone</a>
+    <a href="/exit.html">Exit kiosk</a>
+    <a href="/operator.html">Operator</a>
   </nav>
 </header>
 <main>
   <div class="panel">
     <h1>Dibs: your exact spot, reserved at the gate</h1>
-    <p class="hint">A test front end that plays the clients of the Dibs service. The service itself is
-      headless: these pages only call its published API, described by <code>openapi/dibs-openapi-v1.0.yaml</code>.</p>
+    <p class="hint">A test front end that plays every client of the Dibs service. The service itself is
+      headless: these pages only call its published API, described by <code>openapi/dibs-openapi.yaml</code>.</p>
   </div>
   <div class="cards">
     <div class="card"><a href="/entry.html">1. Entry kiosk</a><p>Press the button: Dibs assigns and holds the best
       free spot that matches your needs, and prints a ticket.</p></div>
-    <div class="card"><a href="/driver.html">2. Driver phone</a><p>Your ticket: see your spot, or report it
-      taken.</p></div>
+    <div class="card"><a href="/driver.html">2. Driver phone</a><p>Your ticket: see your spot, report it taken,
+      check in, and pay.</p></div>
+    <div class="card"><a href="/exit.html">3. Exit kiosk</a><p>Scan the ticket: the gate opens once it is paid,
+      and the spot is released.</p></div>
+    <div class="card"><a href="/operator.html">4. Operator</a><p>Availability per level and zone, unpaid tickets,
+      flagged spots, and the attendant's release.</p></div>
+    <div class="card"><a id="provider" href="#">5. Payment provider</a><p>The mock Stripe's control panel: take it
+      down, slow it, or lose its webhooks.</p></div>
   </div>
 </main>
+<script>
+  el("provider").href = CFG.provider + "/_admin";
+</script>
 </body>
 </html>

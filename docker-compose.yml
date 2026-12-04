@@ -141,6 +141,7 @@ services:
       IDP_ISSUER: https://id.dibs.example
       JWT_AUDIENCE: https://api.dibs.example
       API_PUBLIC_URL: http://localhost:8000
+      MOCKSTRIPE_PUBLIC_URL: http://localhost:8090
     volumes:
       - idp-secrets:/run/secrets/idp:ro
     ports:

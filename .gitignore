@@ -1,3 +1,4 @@
+# Python
 __pycache__/
 *.py[cod]
 .venv/
@@ -7,11 +8,13 @@ venv/
 build/
 dist/
 
+# Secrets and local configuration: never commit these
 .env
 secrets/
 *.pem
 *.key
 
+# Editors / OS
 .vscode/
 .idea/
 .DS_Store

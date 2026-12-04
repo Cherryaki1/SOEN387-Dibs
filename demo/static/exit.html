@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dibs exit kiosk</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/config.js"></script>
+  <script src="/app.js"></script>
+</head>
+<body>
+<header>
+  <strong>Dibs</strong>
+  <nav>
+    <a href="/">Home</a>
+    <a href="/entry.html">Entry kiosk</a>
+    <a href="/driver.html">Driver phone</a>
+    <a href="/exit.html" aria-current="page">Exit kiosk</a>
+    <a href="/operator.html">Operator</a>
+  </nav>
+</header>
+<main>
+  <div class="panel">
+    <h1>Exit kiosk</h1>
+    <p class="hint">Scans the ticket's QR code and calls <code>POST /v1/assignments/{id}/exit</code> with an
+      exit-kiosk token. The scanned ticket is verified like any other token: edit one character and it is refused.</p>
+    <p><label>Ticket to scan <select id="which"></select></label></p>
+    <textarea id="ticket" spellcheck="false"></textarea>
+    <p><button class="primary" id="scan">Scan at the exit</button></p>
+    <div id="result"></div>
+  </div>
+</main>
+<script>
+  ticketOptions("which");
+  function fill() { const t = ticketById(el("which").value); el("ticket").value = t ? t.ticket : ""; }
+  el("which").onchange = fill;
+  fill();
+
+  el("scan").onclick = async () => {
+    const ticket = el("ticket").value.trim();
+    const id = assignmentIdOf(ticket);   // read without trusting: the service verifies it
+    const claims = ticketClaims(ticket);
+    if (!id || !claims) { message("result", "err", "That is not a Dibs ticket."); return; }
+    const token = await getToken("exit-kiosk", claims.garage, "exit-1");
+    const res = await api("POST", `/v1/assignments/${id}/exit`, { token, body: { ticket } });
+    if (res.ok) {
+      message("result", "ok", `<span class="big-spot">Gate OPEN</span><br>Spot ${esc(res.data.spot.label)} is free for the next car.
+        Exited at ${esc(when(res.data.exitedAt))}.`);
+    } else {
+      message("result", "err", `<strong>Gate stays closed.</strong> ${errorHtml(res)}`);
+    }
+  };
+</script>
+</body>
+</html>
