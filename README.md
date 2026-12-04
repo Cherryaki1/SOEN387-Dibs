@@ -1,6 +1,6 @@
 # Dibs
 
-**Company:** Dibs · **Founders:** Botao Yang, Gregory Noire · SOEN 387, Section F, Fall 2026
+**Company:** Dibs · **Founders:** Botao Yang, Gregory Lajoie · SOEN 387, Section F, Fall 2026
 
 Dibs reserves one exact, numbered parking spot for every car entering a gated garage ("Your spot: B-17,
 Level 2"), so nobody circles for a spot and two drivers are never sent to the same one. It is a back-end
